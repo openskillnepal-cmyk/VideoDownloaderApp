@@ -33,5 +33,6 @@ data class DownloadEntity(
     val bytesDownloaded: Long = 0,
     val status: DownloadStatus = DownloadStatus.PENDING,
     val mimeType: String = "video/mp4",
+    val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis()
 )

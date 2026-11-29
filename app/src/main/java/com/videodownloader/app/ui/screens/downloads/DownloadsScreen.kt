@@ -289,6 +289,11 @@ fun DownloadsScreen(
                             },
                             onCancel = {
                                 downloadManager.cancelDownload(item.id)
+                            },
+                            onRetry = {
+                                scope.launch {
+                                    downloadManager.retryDownload(item)
+                                }
                             }
                         )
                     }
@@ -304,7 +309,8 @@ fun DownloadItemCard(
     onPlay: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    onRetry: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -411,6 +417,30 @@ fun DownloadItemCard(
                 }
             }
 
+            // Error Message Display if Failed
+            if (item.status == DownloadStatus.FAILED && !item.errorMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = BrandRose.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = BrandRose, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = item.errorMessage,
+                            color = BrandRose,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
             // Progress Bar if in progress
@@ -481,6 +511,15 @@ fun DownloadItemCard(
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Text("Cancel", fontSize = 12.sp)
+                    }
+                } else if (item.status == DownloadStatus.FAILED) {
+                    OutlinedButton(
+                        onClick = onRetry,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Retry", fontSize = 12.sp)
                     }
                 }
 
