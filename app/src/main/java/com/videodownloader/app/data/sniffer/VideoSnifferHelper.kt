@@ -9,6 +9,7 @@ class VideoSnifferHelper(
     private val onVideoDetected: (DetectedVideo) -> Unit
 ) {
     private val detectedUrls = mutableSetOf<String>()
+    var currentPageTitle: String = ""
 
     fun reset() {
         detectedUrls.clear()
@@ -18,16 +19,19 @@ class VideoSnifferHelper(
      * Inspects network requests intercepted by WebViewClient.
      */
     fun checkWebResource(request: WebResourceRequest): Boolean {
-        val url = request.url.toString()
-        if (isVideoUrl(url)) {
-            registerVideo(url, extractTitleFromUrl(url), inferMimeType(url))
+        val rawUrl = request.url.toString()
+        if (isVideoUrl(rawUrl)) {
+            val cleanUrl = cleanStreamUrl(rawUrl)
+            val title = if (currentPageTitle.isNotBlank()) sanitizeTitle(currentPageTitle) else extractTitleFromUrl(cleanUrl)
+            registerVideo(cleanUrl, title, inferMimeType(cleanUrl))
             return true
         }
 
-        // Check accept / request headers if available
         val acceptHeader = request.requestHeaders["Accept"] ?: ""
         if (acceptHeader.contains("video/")) {
-            registerVideo(url, extractTitleFromUrl(url), acceptHeader)
+            val cleanUrl = cleanStreamUrl(rawUrl)
+            val title = if (currentPageTitle.isNotBlank()) sanitizeTitle(currentPageTitle) else extractTitleFromUrl(cleanUrl)
+            registerVideo(cleanUrl, title, acceptHeader)
             return true
         }
 
@@ -40,21 +44,26 @@ class VideoSnifferHelper(
     @JavascriptInterface
     fun onVideoFound(url: String?, title: String?, mime: String?) {
         if (url.isNullOrBlank() || url.startsWith("blob:") || url.startsWith("data:")) return
-        registerVideo(url, title ?: extractTitleFromUrl(url), mime ?: inferMimeType(url))
+        val cleanUrl = cleanStreamUrl(url)
+        val resolvedTitle = when {
+            !title.isNullOrBlank() -> sanitizeTitle(title)
+            currentPageTitle.isNotBlank() -> sanitizeTitle(currentPageTitle)
+            else -> extractTitleFromUrl(cleanUrl)
+        }
+        registerVideo(cleanUrl, resolvedTitle, mime ?: inferMimeType(cleanUrl))
     }
 
     private fun registerVideo(url: String, title: String, mimeType: String) {
-        // Normalize url for deduplication
-        val cleanUrl = url.trim()
-        if (detectedUrls.contains(cleanUrl)) return
-        detectedUrls.add(cleanUrl)
+        val clean = url.trim()
+        if (detectedUrls.contains(clean)) return
+        detectedUrls.add(clean)
 
         val video = DetectedVideo(
             id = UUID.randomUUID().toString(),
-            url = cleanUrl,
-            title = if (title.isBlank()) extractTitleFromUrl(cleanUrl) else title,
+            url = clean,
+            title = if (title.isBlank()) "Video_${System.currentTimeMillis() % 10000}" else title,
             mimeType = mimeType,
-            quality = inferQuality(cleanUrl)
+            quality = inferQuality(clean)
         )
         onVideoDetected(video)
     }
@@ -70,7 +79,29 @@ class VideoSnifferHelper(
                     url.contains(".mp4?") ||
                     url.contains(".webm?") ||
                     url.contains("/videoplayback?") ||
-                    url.contains(".m3u8?")
+                    url.contains(".m3u8?") ||
+                    url.contains("fbcdn.net/v/") ||
+                    url.contains("video.xx.fbcdn.net")
+        }
+
+        fun cleanStreamUrl(url: String): String {
+            if (url.contains("/videoplayback?")) {
+                // Strip range restriction so Google Video server streams the complete video
+                return url.replace("&range=\\d+-\\d+".toRegex(), "")
+                          .replace("range=\\d+-\\d+&".toRegex(), "")
+            }
+            return url
+        }
+
+        fun sanitizeTitle(title: String): String {
+            return title
+                .replace(" - YouTube", "", ignoreCase = true)
+                .replace(" | Facebook", "", ignoreCase = true)
+                .replace("on Facebook Watch", "", ignoreCase = true)
+                .replace("[^a-zA-Z0-9._ -]".toRegex(), "_")
+                .trim()
+                .take(60)
+                .ifBlank { "Video_${System.currentTimeMillis() % 10000}" }
         }
 
         fun inferMimeType(url: String): String {
@@ -98,12 +129,9 @@ class VideoSnifferHelper(
 
         fun extractTitleFromUrl(url: String): String {
             val name = url.substringBefore("?").substringAfterLast("/")
-            return if (name.length > 4) name else "Video_${System.currentTimeMillis() % 10000}"
+            return if (name.length > 4 && !name.contains("videoplayback")) name else "Video_${System.currentTimeMillis() % 10000}"
         }
 
-        /**
-         * JavaScript snippet to inject into WebView for detecting HTML5 video elements.
-         */
         val JS_SNIFFER_INJECTION = """
             (function() {
                 try {
@@ -113,19 +141,18 @@ class VideoSnifferHelper(
                             var v = videos[i];
                             var src = v.currentSrc || v.src;
                             if (src) {
-                                window.AndroidVideoSniffer.onVideoFound(src, document.title || 'Web Video', 'video/mp4');
+                                window.AndroidVideoSniffer.onVideoFound(src, document.title || '', 'video/mp4');
                             }
                             var sources = v.querySelectorAll('source');
                             for (var j = 0; j < sources.length; j++) {
                                 var s = sources[j];
                                 if (s.src) {
-                                    window.AndroidVideoSniffer.onVideoFound(s.src, document.title || 'Web Video', s.type || 'video/mp4');
+                                    window.AndroidVideoSniffer.onVideoFound(s.src, document.title || '', s.type || 'video/mp4');
                                 }
                             }
                         }
                     }
                     scanVideos();
-                    // Observe DOM changes for dynamically loaded videos
                     var observer = new MutationObserver(function() { scanVideos(); });
                     observer.observe(document.body, { childList: true, subtree: true });
                 } catch(e) {}

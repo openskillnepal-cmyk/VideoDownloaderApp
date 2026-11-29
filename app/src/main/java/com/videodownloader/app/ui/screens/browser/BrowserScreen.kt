@@ -327,7 +327,12 @@ fun BrowserScreen(
                             useWideViewPort = true
                             mediaPlaybackRequiresUserGesture = false
                             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                            userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+                            userAgentString = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+                        }
+
+                        CookieManager.getInstance().apply {
+                            setAcceptCookie(true)
+                            setAcceptThirdPartyCookies(this@apply, true)
                         }
 
                         addJavascriptInterface(snifferHelper, "AndroidVideoSniffer")
@@ -343,8 +348,20 @@ fun BrowserScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                url?.let { viewModel.onPageFinished(it, view?.title) }
+                                url?.let { 
+                                    viewModel.onPageFinished(it, view?.title)
+                                    snifferHelper.currentPageTitle = view?.title ?: ""
+                                }
                                 view?.evaluateJavascript(VideoSnifferHelper.JS_SNIFFER_INJECTION, null)
+                            }
+
+                            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                super.doUpdateVisitedHistory(view, url, isReload)
+                                url?.let {
+                                    if (it.startsWith("http")) {
+                                        viewModel.updateInputUrl(it)
+                                    }
+                                }
                             }
 
                             override fun shouldInterceptRequest(
@@ -378,18 +395,18 @@ fun BrowserScreen(
                                 super.onProgressChanged(view, newProgress)
                                 viewModel.onProgressChanged(newProgress)
                             }
+
+                            override fun onReceivedTitle(view: WebView?, title: String?) {
+                                super.onReceivedTitle(view, title)
+                                title?.let { snifferHelper.currentPageTitle = it }
+                            }
                         }
 
                         loadUrl(uiState.currentUrl)
                         webViewInstance = this
                     }
                 },
-                update = { webView ->
-                    val currentLoaded = webView.url ?: ""
-                    if (uiState.currentUrl.isNotBlank() && currentLoaded != uiState.currentUrl && !uiState.isLoading) {
-                        webView.loadUrl(uiState.currentUrl)
-                    }
-                },
+                update = { /* Do not reload on recomposition; user actions drive navigation */ },
                 modifier = Modifier.fillMaxSize()
             )
         }

@@ -241,19 +241,43 @@ class AppDownloadManager(
     }
 
     private fun openConnectionWithRedirects(initialUrl: String): HttpURLConnection {
-        var url = initialUrl
+        var url = if (initialUrl.contains("/videoplayback?")) {
+            initialUrl.replace("&range=\\d+-\\d+".toRegex(), "").replace("range=\\d+-\\d+&".toRegex(), "")
+        } else initialUrl.trim()
+
         var redirects = 0
         while (redirects < 5) {
             val connection = URL(url).openConnection() as HttpURLConnection
             connection.instanceFollowRedirects = true
-            connection.connectTimeout = 15000
+            connection.connectTimeout = 20000
             connection.readTimeout = 30000
             connection.setRequestProperty(
                 "User-Agent",
                 "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
             )
             connection.setRequestProperty("Accept", "*/*")
+            connection.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
             connection.setRequestProperty("Connection", "keep-alive")
+            connection.setRequestProperty("Sec-Fetch-Mode", "no-cors")
+
+            // Attach session cookies from in-app WebView (fixes Facebook, Instagram, etc.)
+            try {
+                val cookieManager = android.webkit.CookieManager.getInstance()
+                val cookies = cookieManager.getCookie(url)
+                if (!cookies.isNullOrBlank()) {
+                    connection.setRequestProperty("Cookie", cookies)
+                }
+            } catch (_: Exception) {}
+
+            // Set appropriate Referer (Critical for Facebook & YouTube CDN authorization)
+            val referer = when {
+                url.contains("facebook.com") || url.contains("fbcdn.net") -> "https://www.facebook.com/"
+                url.contains("youtube.com") || url.contains("googlevideo.com") -> "https://www.youtube.com/"
+                url.contains("instagram.com") || url.contains("cdninstagram.com") -> "https://www.instagram.com/"
+                url.contains("tiktok.com") -> "https://www.tiktok.com/"
+                else -> url
+            }
+            connection.setRequestProperty("Referer", referer)
 
             val status = connection.responseCode
             if (status == HttpURLConnection.HTTP_MOVED_PERM ||
