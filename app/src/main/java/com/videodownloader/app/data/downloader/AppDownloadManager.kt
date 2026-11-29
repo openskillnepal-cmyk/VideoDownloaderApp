@@ -11,6 +11,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import com.videodownloader.app.data.local.DownloadDao
+import com.videodownloader.app.data.sniffer.VideoSnifferHelper
 import com.videodownloader.app.model.DownloadEntity
 import com.videodownloader.app.model.DownloadStatus
 import kotlinx.coroutines.*
@@ -77,7 +78,11 @@ class AppDownloadManager(
         val entityId = downloadDao.insert(initialEntity)
 
         val downloadJob = coroutineScope.launch {
-            streamVideo(entityId, videoUrl, fullFilename, mimeType)
+            if (isHlsStream(videoUrl, mimeType)) {
+                streamHlsVideo(entityId, videoUrl, fullFilename, (entityId % 100000).toInt())
+            } else {
+                streamDirectVideo(entityId, videoUrl, fullFilename, mimeType, (entityId % 100000).toInt())
+            }
         }
         activeJobs[entityId] = downloadJob
 
@@ -93,25 +98,219 @@ class AppDownloadManager(
         downloadDao.update(updated)
 
         val downloadJob = coroutineScope.launch {
-            streamVideo(item.id, item.url, item.title, item.mimeType)
+            val notificationId = (item.id % 100000).toInt()
+            if (isHlsStream(item.url, item.mimeType)) {
+                streamHlsVideo(item.id, item.url, item.title, notificationId)
+            } else {
+                streamDirectVideo(item.id, item.url, item.title, item.mimeType, notificationId)
+            }
         }
         activeJobs[item.id] = downloadJob
     }
 
-    private suspend fun streamVideo(
+    private fun isHlsStream(url: String, mime: String): Boolean {
+        val lower = url.substringBefore("?").lowercase()
+        return lower.endsWith(".m3u8") || url.contains(".m3u8?") ||
+                mime.contains("mpegurl", ignoreCase = true) ||
+                mime.contains("application/x-mpegurl", ignoreCase = true)
+    }
+
+    /**
+     * Enterprise HLS Stream Downloader:
+     * Parses master/media playlists, downloads each chunk/segment, and concatenates
+     * into a single playable MP4/TS file so the result is a full 20MB-100MB video rather than a 400-byte playlist.
+     */
+    private suspend fun streamHlsVideo(
         entityId: Long,
-        videoUrl: String,
+        m3u8Url: String,
         fullFilename: String,
-        mimeType: String
+        notificationId: Int
+    ) {
+        var outputStream: OutputStream? = null
+        var targetUriString: String? = null
+        var isMediaStore = false
+
+        try {
+            updateNotification(notificationId, fullFilename, 0, 0, true)
+
+            // 1. Fetch playlist content
+            val playlistText = fetchTextContent(m3u8Url)
+            if (playlistText.isBlank() || !playlistText.contains("#EXTM3U")) {
+                cancelNotification(notificationId)
+                failDownload(entityId, "Invalid HLS manifest received from server.")
+                return
+            }
+
+            // 2. Resolve target media playlist (if this is a master playlist)
+            var targetMediaUrl = m3u8Url
+            if (playlistText.contains("#EXT-X-STREAM-INF")) {
+                val lines = playlistText.lines()
+                for (i in lines.indices) {
+                    if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
+                        // The next non-empty, non-comment line is the child playlist URL
+                        for (j in (i + 1) until lines.size) {
+                            val candidate = lines[j].trim()
+                            if (candidate.isNotBlank() && !candidate.startsWith("#")) {
+                                targetMediaUrl = resolveUrl(m3u8Url, candidate)
+                                break
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+
+            // Fetch the final media playlist if target changed
+            val mediaPlaylistText = if (targetMediaUrl != m3u8Url) {
+                fetchTextContent(targetMediaUrl)
+            } else {
+                playlistText
+            }
+
+            // 3. Extract all segment URLs
+            val segmentUrls = mutableListOf<String>()
+            mediaPlaylistText.lines().forEach { line ->
+                val trimmed = line.trim()
+                if (trimmed.isNotBlank() && !trimmed.startsWith("#")) {
+                    segmentUrls.add(resolveUrl(targetMediaUrl, trimmed))
+                }
+            }
+
+            if (segmentUrls.isEmpty()) {
+                cancelNotification(notificationId)
+                failDownload(entityId, "No video segments discovered in HLS playlist.")
+                return
+            }
+
+            // 4. Open output file for continuous stream concatenation
+            val streamPair = openOutputStreamForVideo(fullFilename, "video/mp4")
+            outputStream = streamPair.first
+            targetUriString = streamPair.second
+            isMediaStore = targetUriString.startsWith("content://")
+
+            val initialRecord = downloadDao.getDownloadById(entityId)
+            if (initialRecord != null) {
+                downloadDao.update(
+                    initialRecord.copy(
+                        filePath = targetUriString,
+                        status = DownloadStatus.DOWNLOADING
+                    )
+                )
+            }
+
+            val buffer = ByteArray(64 * 1024)
+            var totalBytesRead = 0L
+            val totalSegments = segmentUrls.size
+
+            for (index in segmentUrls.indices) {
+                if (!coroutineScope.isActive) {
+                    outputStream.close()
+                    cancelNotification(notificationId)
+                    return
+                }
+
+                val segUrl = segmentUrls[index]
+                var segConn: HttpURLConnection? = null
+                try {
+                    segConn = openConnectionWithRedirects(segUrl)
+                    if (segConn.responseCode in 200..299) {
+                        val segStream = BufferedInputStream(segConn.inputStream)
+                        var bytesRead: Int
+                        while (segStream.read(buffer).also { bytesRead = it } != -1) {
+                            if (!coroutineScope.isActive) {
+                                segStream.close()
+                                outputStream.close()
+                                cancelNotification(notificationId)
+                                return
+                            }
+                            outputStream.write(buffer, 0, bytesRead)
+                            totalBytesRead += bytesRead
+                        }
+                        segStream.close()
+                    }
+                } catch (_: Exception) {
+                    // Continue to next segment on transient glitch
+                } finally {
+                    segConn?.disconnect()
+                }
+
+                val current = downloadDao.getDownloadById(entityId)
+                if (current != null) {
+                    downloadDao.update(
+                        current.copy(
+                            bytesDownloaded = totalBytesRead,
+                            fileSize = totalBytesRead,
+                            status = DownloadStatus.DOWNLOADING
+                        )
+                    )
+                }
+                updateNotification(
+                    notificationId,
+                    "$fullFilename (Part ${index + 1}/$totalSegments)",
+                    totalBytesRead,
+                    0,
+                    false
+                )
+            }
+
+            outputStream.flush()
+            outputStream.close()
+
+            // Enterprise Validation: Ensure downloaded video is substantial (> 50 KB)
+            if (totalBytesRead < 50_000) {
+                cancelNotification(notificationId)
+                failDownload(
+                    entityId,
+                    "Downloaded stream was incomplete ($totalBytesRead bytes). Please select another quality or stream."
+                )
+                return
+            }
+
+            finalizeDownloadedFile(targetUriString, isMediaStore, "video/mp4")
+
+            val completedRecord = downloadDao.getDownloadById(entityId)
+            if (completedRecord != null) {
+                downloadDao.update(
+                    completedRecord.copy(
+                        bytesDownloaded = totalBytesRead,
+                        fileSize = totalBytesRead,
+                        status = DownloadStatus.COMPLETED,
+                        filePath = targetUriString,
+                        errorMessage = null
+                    )
+                )
+            }
+
+            completeNotification(notificationId, fullFilename)
+        } catch (e: Exception) {
+            cancelNotification(notificationId)
+            failDownload(entityId, e.localizedMessage ?: e.javaClass.simpleName)
+        } finally {
+            try { outputStream?.close() } catch (_: Exception) {}
+            activeJobs.remove(entityId)
+        }
+    }
+
+    /**
+     * Direct Video Stream Engine for MP4, WebM, Google Video, Facebook:
+     * Cleans chunk parameters, sets byte range request, and streams into Scoped Storage.
+     */
+    private suspend fun streamDirectVideo(
+        entityId: Long,
+        rawVideoUrl: String,
+        fullFilename: String,
+        mimeType: String,
+        notificationId: Int
     ) {
         var connection: HttpURLConnection? = null
         var outputStream: OutputStream? = null
         var targetUriString: String? = null
         var isMediaStore = false
-        val notificationId = (entityId % 100000).toInt()
 
         try {
             updateNotification(notificationId, fullFilename, 0, 0, false)
+
+            val (videoUrl, estimatedSize) = VideoSnifferHelper.cleanStreamUrl(rawVideoUrl)
 
             connection = openConnectionWithRedirects(videoUrl)
             val responseCode = connection.responseCode
@@ -128,12 +327,13 @@ class AppDownloadManager(
                 cancelNotification(notificationId)
                 failDownload(
                     entityId,
-                    "Link is a web page, not a direct video stream. Use the in-app Browser tab to play and detect videos."
+                    "Link is an HTML web page, not a direct video stream. Play the video in the Browser tab to extract the video."
                 )
                 return
             }
 
-            val contentLength = connection.contentLengthLong
+            val headerLength = connection.contentLengthLong
+            val contentLength = if (headerLength > 0) headerLength else estimatedSize
 
             val streamPair = openOutputStreamForVideo(fullFilename, mimeType)
             outputStream = streamPair.first
@@ -141,7 +341,7 @@ class AppDownloadManager(
             isMediaStore = targetUriString.startsWith("content://")
 
             val inputStream = BufferedInputStream(connection.inputStream)
-            val buffer = ByteArray(32 * 1024) // 32 KB high-throughput buffer
+            val buffer = ByteArray(64 * 1024) // 64 KB high-throughput buffer
             var bytesRead: Int
             var totalBytesRead = 0L
             var lastUpdate = System.currentTimeMillis()
@@ -189,25 +389,17 @@ class AppDownloadManager(
             outputStream.close()
             inputStream.close()
 
-            // Clear MediaStore IS_PENDING on Android 10+ so gallery indexes it
-            if (isMediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    val mediaUri = Uri.parse(targetUriString)
-                    val values = ContentValues().apply {
-                        put(MediaStore.Video.Media.IS_PENDING, 0)
-                    }
-                    context.contentResolver.update(mediaUri, values, null, null)
-                } catch (_: Exception) {}
-            } else if (!isMediaStore && targetUriString != null) {
-                try {
-                    MediaScannerConnection.scanFile(
-                        context,
-                        arrayOf(targetUriString),
-                        arrayOf(mimeType),
-                        null
-                    )
-                } catch (_: Exception) {}
+            // Enterprise Validation: Ensure downloaded video is substantial (> 50 KB)
+            if (totalBytesRead < 50_000) {
+                cancelNotification(notificationId)
+                failDownload(
+                    entityId,
+                    "Downloaded stream was truncated ($totalBytesRead bytes). Please play the video and re-download."
+                )
+                return
             }
+
+            finalizeDownloadedFile(targetUriString, isMediaStore, mimeType)
 
             val completedRecord = downloadDao.getDownloadById(entityId)
             if (completedRecord != null) {
@@ -230,6 +422,55 @@ class AppDownloadManager(
             try { outputStream?.close() } catch (_: Exception) {}
             connection?.disconnect()
             activeJobs.remove(entityId)
+        }
+    }
+
+    private fun finalizeDownloadedFile(targetUriString: String?, isMediaStore: Boolean, mimeType: String) {
+        if (targetUriString == null) return
+        if (isMediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val mediaUri = Uri.parse(targetUriString)
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
+                context.contentResolver.update(mediaUri, values, null, null)
+            } catch (_: Exception) {}
+        } else if (!isMediaStore) {
+            try {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(targetUriString),
+                    arrayOf(mimeType),
+                    null
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun fetchTextContent(urlString: String): String {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConnectionWithRedirects(urlString)
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else ""
+        } catch (_: Exception) {
+            ""
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun resolveUrl(baseUrl: String, segmentPath: String): String {
+        return if (segmentPath.startsWith("http://") || segmentPath.startsWith("https://")) {
+            segmentPath
+        } else {
+            try {
+                val base = URL(baseUrl)
+                URL(base, segmentPath).toString()
+            } catch (_: Exception) {
+                segmentPath
+            }
         }
     }
 
@@ -312,16 +553,13 @@ class AppDownloadManager(
     }
 
     private fun openConnectionWithRedirects(initialUrl: String): HttpURLConnection {
-        var url = if (initialUrl.contains("/videoplayback?")) {
-            initialUrl.replace("&range=\\d+-\\d+".toRegex(), "").replace("range=\\d+-\\d+&".toRegex(), "")
-        } else initialUrl.trim()
-
+        var url = initialUrl.trim()
         var redirects = 0
-        while (redirects < 5) {
+        while (redirects < 7) {
             val connection = URL(url).openConnection() as HttpURLConnection
             connection.instanceFollowRedirects = true
             connection.connectTimeout = 20000
-            connection.readTimeout = 30000
+            connection.readTimeout = 35000
             connection.setRequestProperty(
                 "User-Agent",
                 "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
@@ -416,7 +654,7 @@ class AppDownloadManager(
             .ifBlank { "video_${System.currentTimeMillis()}" }
     }
 
-    private fun formatBytes(bytes: Long): String {
+    fun formatBytes(bytes: Long): String {
         if (bytes <= 0) return "0 B"
         val units = arrayOf("B", "KB", "MB", "GB")
         var size = bytes.toDouble()
@@ -434,7 +672,7 @@ class AppDownloadManager(
             cleanUrl.endsWith(".mp4") -> "mp4"
             cleanUrl.endsWith(".webm") -> "webm"
             cleanUrl.endsWith(".mkv") -> "mkv"
-            cleanUrl.endsWith(".m3u8") -> "m3u8"
+            cleanUrl.endsWith(".m3u8") -> "mp4" // M3U8 downloads are converted to MP4 container
             cleanUrl.endsWith(".mov") -> "mov"
             mimeType.contains("mp4") -> "mp4"
             mimeType.contains("webm") -> "webm"

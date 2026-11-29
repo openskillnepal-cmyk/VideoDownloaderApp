@@ -21,17 +21,20 @@ class VideoSnifferHelper(
     fun checkWebResource(request: WebResourceRequest): Boolean {
         val rawUrl = request.url.toString()
         if (isVideoUrl(rawUrl)) {
-            val cleanUrl = cleanStreamUrl(rawUrl)
+            val (cleanUrl, estimatedSize) = cleanStreamUrl(rawUrl)
             val title = if (currentPageTitle.isNotBlank()) sanitizeTitle(currentPageTitle) else extractTitleFromUrl(cleanUrl)
-            registerVideo(cleanUrl, title, inferMimeType(cleanUrl))
+            val mime = inferMimeType(cleanUrl)
+            val quality = inferQuality(cleanUrl)
+            registerVideo(cleanUrl, title, mime, quality, estimatedSize)
             return true
         }
 
         val acceptHeader = request.requestHeaders["Accept"] ?: ""
         if (acceptHeader.contains("video/")) {
-            val cleanUrl = cleanStreamUrl(rawUrl)
+            val (cleanUrl, estimatedSize) = cleanStreamUrl(rawUrl)
             val title = if (currentPageTitle.isNotBlank()) sanitizeTitle(currentPageTitle) else extractTitleFromUrl(cleanUrl)
-            registerVideo(cleanUrl, title, acceptHeader)
+            val quality = inferQuality(cleanUrl)
+            registerVideo(cleanUrl, title, acceptHeader, quality, estimatedSize)
             return true
         }
 
@@ -43,19 +46,39 @@ class VideoSnifferHelper(
      */
     @JavascriptInterface
     fun onVideoFound(url: String?, title: String?, mime: String?) {
+        onVideoFound(url, title, mime, "HD", 0L)
+    }
+
+    @JavascriptInterface
+    fun onVideoFound(url: String?, title: String?, mime: String?, quality: String?, sizeBytes: Long) {
         if (url.isNullOrBlank() || url.startsWith("blob:") || url.startsWith("data:")) return
-        val cleanUrl = cleanStreamUrl(url)
+        val (cleanUrl, parsedSize) = cleanStreamUrl(url)
+        val finalSize = if (sizeBytes > 0) sizeBytes else parsedSize
         val resolvedTitle = when {
             !title.isNullOrBlank() -> sanitizeTitle(title)
             currentPageTitle.isNotBlank() -> sanitizeTitle(currentPageTitle)
             else -> extractTitleFromUrl(cleanUrl)
         }
-        registerVideo(cleanUrl, resolvedTitle, mime ?: inferMimeType(cleanUrl))
+        val resolvedMime = mime ?: inferMimeType(cleanUrl)
+        val resolvedQuality = quality ?: inferQuality(cleanUrl)
+        registerVideo(cleanUrl, resolvedTitle, resolvedMime, resolvedQuality, finalSize)
     }
 
-    private fun registerVideo(url: String, title: String, mimeType: String) {
+    private fun registerVideo(
+        url: String,
+        title: String,
+        mimeType: String,
+        quality: String,
+        sizeBytes: Long
+    ) {
         val clean = url.trim()
-        if (detectedUrls.contains(clean)) return
+        if (clean.isBlank() || detectedUrls.contains(clean)) return
+        
+        // Filter out audio-only streams (e.g., YouTube itag 140 or audio mimes)
+        if (clean.contains("mime=audio") || clean.contains("itag=140") || clean.contains("itag=251") || mimeType.startsWith("audio/")) {
+            return
+        }
+
         detectedUrls.add(clean)
 
         val video = DetectedVideo(
@@ -63,7 +86,8 @@ class VideoSnifferHelper(
             url = clean,
             title = if (title.isBlank()) "Video_${System.currentTimeMillis() % 10000}" else title,
             mimeType = mimeType,
-            quality = inferQuality(clean)
+            quality = quality,
+            sizeBytes = sizeBytes
         )
         onVideoDetected(video)
     }
@@ -84,13 +108,46 @@ class VideoSnifferHelper(
                     url.contains("video.xx.fbcdn.net")
         }
 
-        fun cleanStreamUrl(url: String): String {
-            if (url.contains("/videoplayback?")) {
-                // Strip range restriction so Google Video server streams the complete video
-                return url.replace("&range=\\d+-\\d+".toRegex(), "")
-                          .replace("range=\\d+-\\d+&".toRegex(), "")
+        /**
+         * Cleans and expands segmented / chunked stream URLs to full-file downloadable streams.
+         * Returns a Pair of (CleanedUrl, EstimatedSizeBytes).
+         */
+        fun cleanStreamUrl(url: String): Pair<String, Long> {
+            var clean = url.trim()
+            var estimatedSize = 0L
+
+            // 1. YouTube Video Playback Stream Transformation
+            if (clean.contains("/videoplayback?")) {
+                val clenMatch = Regex("[?&]clen=(\\d+)").find(clean)
+                if (clenMatch != null) {
+                    val clen = clenMatch.groupValues[1].toLongOrNull() ?: 0L
+                    estimatedSize = clen
+                    if (clen > 0) {
+                        // Expand range to cover the entire video file so Google Video doesn't send only chunk 0
+                        val fullRange = "range=0-${clen - 1}"
+                        clean = if (clean.contains(Regex("[?&]range=\\d+-\\d+"))) {
+                            clean.replace(Regex("range=\\d+-\\d+"), fullRange)
+                        } else {
+                            "$clean&$fullRange"
+                        }
+                    }
+                } else {
+                    // Fallback: strip partial range tags
+                    clean = clean.replace(Regex("&range=\\d+-\\d+"), "").replace(Regex("range=\\d+-\\d+&"), "")
+                }
+                return Pair(clean, estimatedSize)
             }
-            return url
+
+            // 2. Facebook CDN Chunk Transformation
+            if (clean.contains("fbcdn.net") || clean.contains("facebook.com")) {
+                clean = clean.replace(Regex("&bytestart=\\d+&byteend=\\d+"), "")
+                             .replace(Regex("bytestart=\\d+&byteend=\\d+&"), "")
+                             .replace(Regex("&bytestart=\\d+"), "")
+                             .replace(Regex("&byteend=\\d+"), "")
+                return Pair(clean, estimatedSize)
+            }
+
+            return Pair(clean, estimatedSize)
         }
 
         fun sanitizeTitle(title: String): String {
@@ -107,10 +164,10 @@ class VideoSnifferHelper(
         fun inferMimeType(url: String): String {
             val lower = url.substringBefore("?").lowercase()
             return when {
-                lower.endsWith(".mp4") -> "video/mp4"
-                lower.endsWith(".webm") -> "video/webm"
+                lower.endsWith(".m3u8") || url.contains(".m3u8?") -> "application/vnd.apple.mpegurl"
+                lower.endsWith(".mp4") || url.contains(".mp4?") -> "video/mp4"
+                lower.endsWith(".webm") || url.contains(".webm?") -> "video/webm"
                 lower.endsWith(".mkv") -> "video/x-matroska"
-                lower.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
                 lower.endsWith(".mov") -> "video/quicktime"
                 else -> "video/mp4"
             }
@@ -118,12 +175,16 @@ class VideoSnifferHelper(
 
         fun inferQuality(url: String): String {
             return when {
+                url.contains("itag=22") -> "720p (HD Progressive)"
+                url.contains("itag=18") -> "360p (SD Progressive)"
+                url.contains("itag=137") || url.contains("itag=248") -> "1080p (FHD)"
+                url.contains("itag=136") || url.contains("itag=247") -> "720p (HD)"
                 url.contains("1080") -> "1080p (FHD)"
                 url.contains("720") -> "720p (HD)"
                 url.contains("480") -> "480p (SD)"
                 url.contains("360") -> "360p"
-                url.contains(".m3u8") -> "HLS Stream"
-                else -> "HD"
+                url.contains(".m3u8") -> "HLS Video Stream"
+                else -> "HD (MP4)"
             }
         }
 
@@ -135,26 +196,80 @@ class VideoSnifferHelper(
         val JS_SNIFFER_INJECTION = """
             (function() {
                 try {
-                    function scanVideos() {
+                    function report(url, title, mime, quality, size) {
+                        if (!url || typeof url !== 'string') return;
+                        if (url.indexOf('blob:') === 0 || url.indexOf('data:') === 0) return;
+                        if (window.AndroidVideoSniffer) {
+                            try {
+                                window.AndroidVideoSniffer.onVideoFound(url, title || document.title || '', mime || 'video/mp4', quality || 'HD', size || 0);
+                            } catch(e) {}
+                        }
+                    }
+
+                    function scanPage() {
+                        // 1. Scan HTML5 Video & Source tags
                         var videos = document.querySelectorAll('video');
                         for (var i = 0; i < videos.length; i++) {
                             var v = videos[i];
                             var src = v.currentSrc || v.src;
-                            if (src) {
-                                window.AndroidVideoSniffer.onVideoFound(src, document.title || '', 'video/mp4');
+                            if (src && src.indexOf('blob:') !== 0) {
+                                report(src, document.title, 'video/mp4', 'HD', 0);
                             }
                             var sources = v.querySelectorAll('source');
                             for (var j = 0; j < sources.length; j++) {
                                 var s = sources[j];
-                                if (s.src) {
-                                    window.AndroidVideoSniffer.onVideoFound(s.src, document.title || '', s.type || 'video/mp4');
+                                if (s.src && s.src.indexOf('blob:') !== 0) {
+                                    report(s.src, document.title, s.type || 'video/mp4', 'HD', 0);
                                 }
                             }
                         }
+
+                        // 2. Facebook Enterprise Native MP4 Extractor
+                        if (location.host.indexOf('facebook.com') !== -1) {
+                            var html = document.documentElement.innerHTML;
+                            var fbRegexes = [
+                                /"browser_native_hd_url":"(https:[^"]+)"/g,
+                                /"browser_native_sd_url":"(https:[^"]+)"/g,
+                                /"playable_url_quality_hd":"(https:[^"]+)"/g,
+                                /"playable_url":"(https:[^"]+)"/g,
+                                /"hd_src":"(https:[^"]+)"/g,
+                                /"sd_src":"(https:[^"]+)"/g
+                            ];
+                            for (var r = 0; r < fbRegexes.length; r++) {
+                                var regex = fbRegexes[r];
+                                var match;
+                                while ((match = regex.exec(html)) !== null) {
+                                    var raw = match[1].replace(/\\\/|\\\//g, '/').replace(/\\u0026/g, '&');
+                                    var qual = (regex.source.indexOf('hd') !== -1) ? '1080p / 720p HD' : 'SD';
+                                    report(raw, document.title, 'video/mp4', qual, 0);
+                                }
+                            }
+                        }
+
+                        // 3. YouTube Enterprise Extractor (Inspect window.ytInitialPlayerResponse)
+                        if (location.host.indexOf('youtube.com') !== -1) {
+                            try {
+                                var pr = window.ytInitialPlayerResponse;
+                                if (pr && pr.streamingData && pr.streamingData.formats) {
+                                    var videoTitle = (pr.videoDetails && pr.videoDetails.title) ? pr.videoDetails.title : document.title;
+                                    var formats = pr.streamingData.formats;
+                                    for (var f = 0; f < formats.length; f++) {
+                                        var fmt = formats[f];
+                                        if (fmt.url) {
+                                            var qual = fmt.qualityLabel ? (fmt.qualityLabel + ' (MP4)') : 'HD';
+                                            var sz = fmt.contentLength ? parseInt(fmt.contentLength) : 0;
+                                            report(fmt.url, videoTitle, fmt.mimeType || 'video/mp4', qual, sz);
+                                        }
+                                    }
+                                }
+                            } catch(e) {}
+                        }
                     }
-                    scanVideos();
-                    var observer = new MutationObserver(function() { scanVideos(); });
-                    observer.observe(document.body, { childList: true, subtree: true });
+
+                    scanPage();
+                    if (!window.__agySnifferLoop) {
+                        window.__agySnifferLoop = setInterval(scanPage, 1800);
+                    }
                 } catch(e) {}
             })();
         """.trimIndent()
