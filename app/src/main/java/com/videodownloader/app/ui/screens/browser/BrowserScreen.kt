@@ -7,18 +7,27 @@ import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.*
 import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -31,7 +40,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.videodownloader.app.data.sniffer.VideoSnifferHelper
 import com.videodownloader.app.model.DetectedVideo
+import com.videodownloader.app.ui.theme.*
 import kotlinx.coroutines.launch
+
+data class WebPortal(val name: String, val url: String, val color: Color)
+
+val POPULAR_PORTALS = listOf(
+    WebPortal("Google", "https://www.google.com", Color(0xFF4285F4)),
+    WebPortal("Archive", "https://archive.org/details/movies", Color(0xFF333333)),
+    WebPortal("Dailymotion", "https://www.dailymotion.com", Color(0xFF0066DC)),
+    WebPortal("Vimeo", "https://vimeo.com/watch", Color(0xFF1AB7EA)),
+    WebPortal("Big Buck Bunny", "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4", Color(0xFF00E5FF))
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -61,19 +81,32 @@ fun BrowserScreen(
         }
     }
 
+    // Pulse animation for the detected videos button
+    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(800, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "scale"
+    )
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             Surface(
-                tonalElevation = 3.dp,
-                color = MaterialTheme.colorScheme.surface
+                tonalElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Column {
-                    // Address Bar Row
+                    // Enterprise Address Bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
@@ -81,93 +114,160 @@ fun BrowserScreen(
                                 if (webViewInstance?.canGoBack() == true) {
                                     webViewInstance?.goBack()
                                 }
-                            }
+                            },
+                            modifier = Modifier.size(36.dp)
                         ) {
-                            Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                            Icon(Icons.Default.ArrowBack, contentDescription = "Back", modifier = Modifier.size(20.dp))
                         }
 
-                        TextField(
-                            value = uiState.inputUrl,
-                            onValueChange = { viewModel.updateInputUrl(it) },
+                        IconButton(
+                            onClick = {
+                                if (webViewInstance?.canGoForward() == true) {
+                                    webViewInstance?.goForward()
+                                }
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(Icons.Default.ArrowForward, contentDescription = "Forward", modifier = Modifier.size(20.dp))
+                        }
+
+                        // Search Pill
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(52.dp),
-                            singleLine = true,
-                            placeholder = { Text("Search or type URL...", fontSize = 14.sp) },
-                            shape = RoundedCornerShape(24.dp),
-                            colors = TextFieldDefaults.colors(
-                                focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                                unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent
-                            ),
-                            keyboardOptions = KeyboardOptions(
-                                imeAction = ImeAction.Search,
-                                keyboardType = KeyboardType.Uri
-                            ),
-                            keyboardActions = KeyboardActions(
-                                onSearch = {
-                                    executeSearch(uiState.inputUrl)
-                                }
-                            ),
-                            trailingIcon = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (uiState.inputUrl.isNotBlank()) {
-                                        IconButton(onClick = { viewModel.updateInputUrl("") }) {
-                                            Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
-                                        }
-                                    }
+                                .height(46.dp)
+                                .padding(horizontal = 4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 12.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Lock,
+                                    contentDescription = null,
+                                    tint = if (uiState.currentUrl.startsWith("https")) BrandEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+
+                                Spacer(modifier = Modifier.width(6.dp))
+
+                                TextField(
+                                    value = uiState.inputUrl,
+                                    onValueChange = { viewModel.updateInputUrl(it) },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    placeholder = {
+                                        Text(
+                                            "Search or enter URL...",
+                                            fontSize = 13.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                        )
+                                    },
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                                    colors = TextFieldDefaults.colors(
+                                        focusedContainerColor = Color.Transparent,
+                                        unfocusedContainerColor = Color.Transparent,
+                                        disabledContainerColor = Color.Transparent,
+                                        focusedIndicatorColor = Color.Transparent,
+                                        unfocusedIndicatorColor = Color.Transparent
+                                    ),
+                                    keyboardOptions = KeyboardOptions(
+                                        imeAction = ImeAction.Search,
+                                        keyboardType = KeyboardType.Uri
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = { executeSearch(uiState.inputUrl) }
+                                    )
+                                )
+
+                                if (uiState.inputUrl.isNotBlank()) {
                                     IconButton(
-                                        onClick = {
-                                            executeSearch(uiState.inputUrl)
-                                        }
+                                        onClick = { viewModel.updateInputUrl("") },
+                                        modifier = Modifier.size(28.dp)
                                     ) {
-                                        Icon(Icons.Default.Search, contentDescription = "Go")
+                                        Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
                                     }
+                                }
+
+                                IconButton(
+                                    onClick = { executeSearch(uiState.inputUrl) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ArrowForward,
+                                        contentDescription = "Go",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 }
                             }
-                        )
+                        }
 
                         IconButton(
-                            onClick = { webViewInstance?.reload() }
+                            onClick = { webViewInstance?.reload() },
+                            modifier = Modifier.size(36.dp)
                         ) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", modifier = Modifier.size(20.dp))
                         }
                     }
 
-                    // Loading progress
+                    // Linear Animated Progress Bar
                     if (uiState.isLoading) {
                         LinearProgressIndicator(
                             progress = { uiState.pageProgress / 100f },
-                            modifier = Modifier.fillMaxWidth().height(2.dp),
-                            color = MaterialTheme.colorScheme.primary
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                     }
 
-                    // Quick Bookmarks / Chips
+                    // Quick Portal Chips
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        QuickBookmarkChip(label = "Google", url = "https://www.google.com") { url ->
-                            executeSearch(url)
-                        }
-                        QuickBookmarkChip(label = "Archive Video", url = "https://archive.org/details/movies") { url ->
-                            executeSearch(url)
-                        }
-                        QuickBookmarkChip(label = "Sample MP4", url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4") { url ->
-                            executeSearch(url)
-                        }
-                        QuickBookmarkChip(label = "Dailymotion", url = "https://www.dailymotion.com") { url ->
-                            executeSearch(url)
+                        POPULAR_PORTALS.forEach { portal ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { executeSearch(portal.url) }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(portal.color)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = portal.name,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         },
         floatingActionButton = {
-            // Sniffer Download Badge FAB
             AnimatedVisibility(
                 visible = uiState.detectedVideos.isNotEmpty(),
                 enter = scaleIn() + fadeIn(),
@@ -176,22 +276,32 @@ fun BrowserScreen(
                 BadgedBox(
                     badge = {
                         Badge(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError
+                            containerColor = BrandRose,
+                            contentColor = Color.White,
+                            modifier = Modifier.offset(x = (-4).dp, y = 4.dp)
                         ) {
                             Text(
                                 text = uiState.detectedVideos.size.toString(),
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp
                             )
                         }
                     }
                 ) {
-                    FloatingActionButton(
+                    ExtendedFloatingActionButton(
                         onClick = { viewModel.setBottomSheetVisible(true) },
                         containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.scale(if (uiState.detectedVideos.isNotEmpty()) pulseScale else 1.0f),
+                        elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 8.dp)
                     ) {
-                        Icon(Icons.Default.Download, contentDescription = "Detected Videos")
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Download (${uiState.detectedVideos.size})",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
                     }
                 }
             }
@@ -234,7 +344,6 @@ fun BrowserScreen(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 url?.let { viewModel.onPageFinished(it, view?.title) }
-                                // Inject JavaScript detector
                                 view?.evaluateJavascript(VideoSnifferHelper.JS_SNIFFER_INJECTION, null)
                             }
 
@@ -276,7 +385,6 @@ fun BrowserScreen(
                     }
                 },
                 update = { webView ->
-                    // Synchronize webView with currentUrl if changed from state
                     val currentLoaded = webView.url ?: ""
                     if (uiState.currentUrl.isNotBlank() && currentLoaded != uiState.currentUrl && !uiState.isLoading) {
                         webView.loadUrl(uiState.currentUrl)
@@ -290,26 +398,54 @@ fun BrowserScreen(
         if (uiState.isBottomSheetVisible) {
             ModalBottomSheet(
                 onDismissRequest = { viewModel.setBottomSheetVisible(false) },
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 32.dp)
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 36.dp)
                 ) {
-                    Text(
-                        text = "Detected Videos (${uiState.detectedVideos.size})",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.padding(vertical = 12.dp)
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Detected Videos",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${uiState.detectedVideos.size} media stream(s) available for download",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        IconButton(onClick = { viewModel.setBottomSheetVisible(false) }) {
+                            Icon(Icons.Default.Close, contentDescription = "Close")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
 
                     if (uiState.detectedVideos.isEmpty()) {
-                        Text(
-                            text = "No videos detected on this page yet. Play the video on the page to trigger detection.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 16.dp)
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "No videos detected on this page yet. Play the video on the page to trigger detection.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        }
                     } else {
                         uiState.detectedVideos.forEach { video ->
                             DetectedVideoCard(
@@ -318,7 +454,7 @@ fun BrowserScreen(
                                     viewModel.downloadVideo(video)
                                     viewModel.setBottomSheetVisible(false)
                                     scope.launch {
-                                        snackbarHostState.showSnackbar("Download started for: ${video.title}")
+                                        snackbarHostState.showSnackbar("Download started: ${video.title}")
                                     }
                                 },
                                 onPreview = {
@@ -326,21 +462,13 @@ fun BrowserScreen(
                                     onPreviewVideo(video.url, video.title)
                                 }
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                         }
                     }
                 }
             }
         }
     }
-}
-
-@Composable
-fun QuickBookmarkChip(label: String, url: String, onClick: (String) -> Unit) {
-    SuggestionChip(
-        onClick = { onClick(url) },
-        label = { Text(label, fontSize = 12.sp) }
-    )
 }
 
 @Composable
@@ -352,9 +480,9 @@ fun DetectedVideoCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        shape = RoundedCornerShape(12.dp)
+        shape = RoundedCornerShape(16.dp)
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -362,7 +490,7 @@ fun DetectedVideoCard(
             ) {
                 Text(
                     text = video.title,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -370,31 +498,31 @@ fun DetectedVideoCard(
                 )
 
                 Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(6.dp),
+                    color = BrandPurple.copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.padding(start = 8.dp)
                 ) {
                     Text(
                         text = video.quality,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = BrandCyan,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             Text(
                 text = video.url,
                 fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -403,20 +531,22 @@ fun DetectedVideoCard(
             ) {
                 OutlinedButton(
                     onClick = onPreview,
+                    shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.padding(end = 8.dp)
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = "Preview", modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Preview")
+                    Text("Preview", fontSize = 12.sp)
                 }
 
                 Button(
                     onClick = onDownload,
+                    shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                 ) {
                     Icon(Icons.Default.Download, contentDescription = "Download", modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Download")
+                    Text("Download", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
