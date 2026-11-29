@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AnyVideo Downloader</string>
+    <string name="tab_browser">Web Browser</string>
+    <string name="tab_direct">Direct Link</string>
+    <string name="tab_downloads">My Downloads</string>
+    <string name="search_hint">Paste link or type URL...</string>
+    <string name="download_now">Download Video</string>
+    <string name="detected_videos">Detected Videos</string>
+    <string name="no_videos_detected">No downloadable videos detected on this page yet.</string>
+</resources>
