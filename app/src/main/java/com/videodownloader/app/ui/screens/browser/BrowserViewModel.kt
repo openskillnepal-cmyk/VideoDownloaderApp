@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 data class BrowserUiState(
     val currentUrl: String = "https://www.google.com",
@@ -31,13 +33,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.value = _uiState.value.copy(inputUrl = url)
     }
 
-    fun loadUrl(url: String) {
+    fun loadUrl(url: String): String {
         var formattedUrl = url.trim()
-        if (!formattedUrl.startsWith("http://") && !formattedUrl.startsWith("https://")) {
+        if (formattedUrl.isBlank()) {
+            formattedUrl = "https://www.google.com"
+        } else if (!formattedUrl.startsWith("http://") && !formattedUrl.startsWith("https://")) {
             formattedUrl = if (formattedUrl.contains(".") && !formattedUrl.contains(" ")) {
                 "https://$formattedUrl"
             } else {
-                "https://www.google.com/search?q=${formattedUrl.replace(" ", "+")}"
+                val encoded = URLEncoder.encode(formattedUrl, StandardCharsets.UTF_8.toString())
+                "https://www.google.com/search?q=$encoded"
             }
         }
         _uiState.value = _uiState.value.copy(
@@ -46,6 +51,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             detectedVideos = emptyList(),
             isBottomSheetVisible = false
         )
+        return formattedUrl
     }
 
     fun onPageStarted(url: String) {

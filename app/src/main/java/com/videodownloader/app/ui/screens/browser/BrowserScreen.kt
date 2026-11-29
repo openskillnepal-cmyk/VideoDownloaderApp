@@ -1,24 +1,29 @@
 package com.videodownloader.app.ui.screens.browser
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.*
 import androidx.compose.animation.*
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,6 +44,16 @@ fun BrowserScreen(
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+
+    val executeSearch: (String) -> Unit = { query ->
+        keyboardController?.hide()
+        focusManager.clearFocus()
+        val formatted = viewModel.loadUrl(query)
+        webViewInstance?.loadUrl(formatted)
+    }
 
     val snifferHelper = remember {
         VideoSnifferHelper { detectedVideo ->
@@ -84,6 +99,15 @@ fun BrowserScreen(
                                 focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
                                 unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent
                             ),
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = ImeAction.Search,
+                                keyboardType = KeyboardType.Uri
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    executeSearch(uiState.inputUrl)
+                                }
+                            ),
                             trailingIcon = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (uiState.inputUrl.isNotBlank()) {
@@ -93,8 +117,7 @@ fun BrowserScreen(
                                     }
                                     IconButton(
                                         onClick = {
-                                            viewModel.loadUrl(uiState.inputUrl)
-                                            webViewInstance?.loadUrl(uiState.inputUrl)
+                                            executeSearch(uiState.inputUrl)
                                         }
                                     ) {
                                         Icon(Icons.Default.Search, contentDescription = "Go")
@@ -128,20 +151,16 @@ fun BrowserScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         QuickBookmarkChip(label = "Google", url = "https://www.google.com") { url ->
-                            viewModel.loadUrl(url)
-                            webViewInstance?.loadUrl(url)
+                            executeSearch(url)
                         }
                         QuickBookmarkChip(label = "Archive Video", url = "https://archive.org/details/movies") { url ->
-                            viewModel.loadUrl(url)
-                            webViewInstance?.loadUrl(url)
+                            executeSearch(url)
                         }
                         QuickBookmarkChip(label = "Sample MP4", url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4") { url ->
-                            viewModel.loadUrl(url)
-                            webViewInstance?.loadUrl(url)
+                            executeSearch(url)
                         }
                         QuickBookmarkChip(label = "Dailymotion", url = "https://www.dailymotion.com") { url ->
-                            viewModel.loadUrl(url)
-                            webViewInstance?.loadUrl(url)
+                            executeSearch(url)
                         }
                     }
                 }
@@ -226,6 +245,23 @@ fun BrowserScreen(
                                 request?.let { snifferHelper.checkWebResource(it) }
                                 return super.shouldInterceptRequest(view, request)
                             }
+
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val url = request?.url?.toString() ?: return false
+                                if (url.startsWith("http://") || url.startsWith("https://")) {
+                                    return false
+                                }
+                                return try {
+                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                    view?.context?.startActivity(intent)
+                                    true
+                                } catch (_: Exception) {
+                                    true
+                                }
+                            }
                         }
 
                         webChromeClient = object : WebChromeClient() {
@@ -237,6 +273,13 @@ fun BrowserScreen(
 
                         loadUrl(uiState.currentUrl)
                         webViewInstance = this
+                    }
+                },
+                update = { webView ->
+                    // Synchronize webView with currentUrl if changed from state
+                    val currentLoaded = webView.url ?: ""
+                    if (uiState.currentUrl.isNotBlank() && currentLoaded != uiState.currentUrl && !uiState.isLoading) {
+                        webView.loadUrl(uiState.currentUrl)
                     }
                 },
                 modifier = Modifier.fillMaxSize()
@@ -325,7 +368,7 @@ fun DetectedVideoCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                
+
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(6.dp),

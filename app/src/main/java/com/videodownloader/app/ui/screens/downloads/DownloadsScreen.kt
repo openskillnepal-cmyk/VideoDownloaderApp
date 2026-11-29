@@ -102,8 +102,8 @@ fun DownloadsScreen(
                         DownloadItemCard(
                             item = item,
                             onPlay = {
-                                val target = item.filePath ?: item.url
-                                onPlayVideo(target, item.title)
+                                val playableTarget = downloadManager.getPlayableUri(item)
+                                onPlayVideo(playableTarget, item.title)
                             },
                             onShare = {
                                 shareDownloadedVideo(context, item)

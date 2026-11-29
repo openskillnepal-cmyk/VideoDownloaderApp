@@ -35,14 +35,22 @@ class AppDownloadManager(
             "$sanitizedTitle.$fileExtension"
         }
 
+        // Ensure target directory exists
+        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val downloadFolder = File(moviesDir, "VideoDownloader")
+        if (!downloadFolder.exists()) {
+            downloadFolder.mkdirs()
+        }
+        val targetFile = File(downloadFolder, fullFilename)
+
         val request = DownloadManager.Request(Uri.parse(videoUrl)).apply {
             setTitle(fullFilename)
             setDescription("Downloading video...")
             setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             setAllowedOverMetered(true)
             setAllowedOverRoaming(true)
-            
-            // Save to public Movies/VideoDownloader folder (Android Scoped Storage)
+
+            // Save to public Movies/VideoDownloader folder (Scoped Storage)
             setDestinationInExternalPublicDir(
                 Environment.DIRECTORY_MOVIES,
                 "VideoDownloader/$fullFilename"
@@ -56,7 +64,7 @@ class AppDownloadManager(
             downloadId = downloadId,
             url = videoUrl,
             title = fullFilename,
-            filePath = null,
+            filePath = targetFile.absolutePath, // Pre-record absolute path
             fileSize = 0,
             bytesDownloaded = 0,
             status = DownloadStatus.DOWNLOADING,
@@ -80,7 +88,9 @@ class AppDownloadManager(
 
     suspend fun deleteDownload(item: DownloadEntity) {
         if (item.downloadId > 0) {
-            systemDownloadManager.remove(item.downloadId)
+            try {
+                systemDownloadManager.remove(item.downloadId)
+            } catch (_: Exception) {}
         }
         item.filePath?.let { path ->
             try {
@@ -89,6 +99,40 @@ class AppDownloadManager(
             } catch (_: Exception) {}
         }
         downloadDao.delete(item)
+    }
+
+    /**
+     * Resolves the best playable URI for ExoPlayer across Android 10+ Scoped Storage.
+     */
+    fun getPlayableUri(item: DownloadEntity): String {
+        // 1. Try system DownloadManager content URI
+        if (item.downloadId > 0) {
+            try {
+                val dmUri = systemDownloadManager.getUriForDownloadedFile(item.downloadId)
+                if (dmUri != null) return dmUri.toString()
+            } catch (_: Exception) {}
+        }
+
+        // 2. Check local file on storage
+        item.filePath?.let { path ->
+            if (path.startsWith("content://") || path.startsWith("http://") || path.startsWith("https://")) {
+                return path
+            }
+            val file = File(path)
+            if (file.exists()) {
+                return Uri.fromFile(file).toString()
+            }
+        }
+
+        // 3. Fallback to expected Movies/VideoDownloader path
+        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val candidate = File(moviesDir, "VideoDownloader/${item.title}")
+        if (candidate.exists()) {
+            return Uri.fromFile(candidate).toString()
+        }
+
+        // 4. Fallback to stream URL
+        return item.filePath ?: item.url
     }
 
     private fun startProgressTracker() {
@@ -131,7 +175,11 @@ class AppDownloadManager(
                     else -> DownloadStatus.PENDING
                 }
 
-                val resolvedPath = localUri?.let { Uri.parse(it).path } ?: existing.filePath
+                // Resolve path without stripping URI schemes
+                val resolvedPath = when {
+                    localUri != null -> localUri
+                    else -> existing.filePath
+                }
 
                 downloadDao.update(
                     existing.copy(
