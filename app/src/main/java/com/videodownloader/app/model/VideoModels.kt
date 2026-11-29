@@ -18,6 +18,7 @@ data class DetectedVideo(
     val mimeType: String = "video/mp4",
     val quality: String = "HD",
     val sizeBytes: Long = 0,
+    val isPlaying: Boolean = false,
     val detectedAt: Long = System.currentTimeMillis()
 )
 

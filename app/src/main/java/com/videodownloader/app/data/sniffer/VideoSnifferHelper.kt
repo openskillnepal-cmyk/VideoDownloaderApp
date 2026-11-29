@@ -6,7 +6,9 @@ import com.videodownloader.app.model.DetectedVideo
 import java.util.UUID
 
 class VideoSnifferHelper(
-    private val onVideoDetected: (DetectedVideo) -> Unit
+    private val onVideoDetected: (DetectedVideo) -> Unit,
+    private val onActiveVideoChanged: ((DetectedVideo) -> Unit)? = null,
+    private val onDirectDownloadRequested: ((DetectedVideo) -> Unit)? = null
 ) {
     private val detectedUrls = mutableSetOf<String>()
     var currentPageTitle: String = ""
@@ -71,6 +73,60 @@ class VideoSnifferHelper(
         val resolvedMime = mime ?: inferMimeType(cleanUrl)
         val resolvedQuality = quality ?: inferQuality(cleanUrl)
         registerVideo(cleanUrl, resolvedTitle, resolvedMime, resolvedQuality, finalSize)
+    }
+
+    /**
+     * Called when user taps the dedicated in-page download button directly on a specific video.
+     */
+    @JavascriptInterface
+    fun onDirectDownloadClick(url: String?, title: String?, mime: String?, quality: String?, sizeBytes: Long) {
+        if (url.isNullOrBlank()) return
+        val (cleanUrl, parsedSize) = cleanStreamUrl(url)
+        val finalSize = if (sizeBytes > 0) sizeBytes else parsedSize
+        val resolvedTitle = when {
+            !title.isNullOrBlank() -> sanitizeTitle(title)
+            currentPageTitle.isNotBlank() -> sanitizeTitle(currentPageTitle)
+            else -> extractTitleFromUrl(cleanUrl)
+        }
+        val resolvedMime = mime ?: inferMimeType(cleanUrl)
+        val resolvedQuality = quality ?: inferQuality(cleanUrl)
+        val video = DetectedVideo(
+            id = UUID.randomUUID().toString(),
+            url = cleanUrl,
+            title = resolvedTitle,
+            mimeType = resolvedMime,
+            quality = resolvedQuality,
+            sizeBytes = finalSize,
+            isPlaying = true
+        )
+        onDirectDownloadRequested?.invoke(video)
+    }
+
+    /**
+     * Called when a specific video begins playback, making it the active focused video.
+     */
+    @JavascriptInterface
+    fun onActiveVideoPlaying(url: String?, title: String?, mime: String?, quality: String?, sizeBytes: Long) {
+        if (url.isNullOrBlank()) return
+        val (cleanUrl, parsedSize) = cleanStreamUrl(url)
+        val finalSize = if (sizeBytes > 0) sizeBytes else parsedSize
+        val resolvedTitle = when {
+            !title.isNullOrBlank() -> sanitizeTitle(title)
+            currentPageTitle.isNotBlank() -> sanitizeTitle(currentPageTitle)
+            else -> extractTitleFromUrl(cleanUrl)
+        }
+        val resolvedMime = mime ?: inferMimeType(cleanUrl)
+        val resolvedQuality = quality ?: inferQuality(cleanUrl)
+        val video = DetectedVideo(
+            id = UUID.randomUUID().toString(),
+            url = cleanUrl,
+            title = resolvedTitle,
+            mimeType = resolvedMime,
+            quality = resolvedQuality,
+            sizeBytes = finalSize,
+            isPlaying = true
+        )
+        onActiveVideoChanged?.invoke(video)
     }
 
     private fun registerVideo(
@@ -158,7 +214,6 @@ class VideoSnifferHelper(
                         }
                     }
                 } else {
-                    // Fallback: strip partial range tags
                     clean = clean.replace(Regex("&range=\\d+-\\d+"), "").replace(Regex("range=\\d+-\\d+&"), "")
                 }
                 return Pair(clean, estimatedSize)
@@ -222,6 +277,39 @@ class VideoSnifferHelper(
         val JS_SNIFFER_INJECTION = """
             (function() {
                 try {
+                    // Inject dedicated styles for video overlays
+                    var styleId = 'agy-dedicated-styles';
+                    if (!document.getElementById(styleId)) {
+                        var st = document.createElement('style');
+                        st.id = styleId;
+                        st.innerHTML = 
+                            '.agy-dedicated-badge {' +
+                            '  position: absolute !important;' +
+                            '  top: 12px !important;' +
+                            '  right: 12px !important;' +
+                            '  z-index: 2147483647 !important;' +
+                            '  background: linear-gradient(135deg, #00E5FF 0%, #0072FF 100%) !important;' +
+                            '  color: #ffffff !important;' +
+                            '  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;' +
+                            '  font-size: 11px !important;' +
+                            '  font-weight: 700 !important;' +
+                            '  padding: 6px 12px !important;' +
+                            '  border-radius: 18px !important;' +
+                            '  box-shadow: 0 4px 12px rgba(0,0,0,0.5) !important;' +
+                            '  cursor: pointer !important;' +
+                            '  display: flex !important;' +
+                            '  align-items: center !important;' +
+                            '  gap: 5px !important;' +
+                            '  user-select: none !important;' +
+                            '  pointer-events: auto !important;' +
+                            '  opacity: 0.95 !important;' +
+                            '}' +
+                            '.agy-dedicated-badge:active {' +
+                            '  transform: scale(0.92) !important;' +
+                            '}';
+                        document.head.appendChild(st);
+                    }
+
                     function isWebPage(u) {
                         if (!u || typeof u !== 'string') return true;
                         if (u === window.location.href || u === window.location.href + '#' || (u + '/') === window.location.href) return true;
@@ -231,79 +319,105 @@ class VideoSnifferHelper(
                         return false;
                     }
 
-                    function report(url, title, mime, quality, size) {
-                        if (!url || typeof url !== 'string' || isWebPage(url)) return;
-                        if (url.indexOf('blob:') === 0 || url.indexOf('data:') === 0) return;
-                        if (window.AndroidVideoSniffer) {
-                            try {
-                                window.AndroidVideoSniffer.onVideoFound(url, title || document.title || '', mime || 'video/mp4', quality || 'HD', size || 0);
-                            } catch(e) {}
+                    function resolveBestStream(video) {
+                        var src = video.currentSrc || video.src;
+                        if (src && !isWebPage(src) && src.indexOf('blob:') !== 0) {
+                            return { url: src, title: document.title, mime: 'video/mp4', quality: 'HD', size: 0 };
                         }
-                    }
-
-                    function scanPage() {
-                        // 1. Scan HTML5 Video & Source tags
-                        var videos = document.querySelectorAll('video');
-                        for (var i = 0; i < videos.length; i++) {
-                            var v = videos[i];
-                            var src = v.currentSrc || v.src;
-                            if (src && !isWebPage(src) && src.indexOf('blob:') !== 0) {
-                                report(src, document.title, 'video/mp4', 'HD', 0);
-                            }
-                            var sources = v.querySelectorAll('source');
-                            for (var j = 0; j < sources.length; j++) {
-                                var s = sources[j];
-                                if (s.src && !isWebPage(s.src) && s.src.indexOf('blob:') !== 0) {
-                                    report(s.src, document.title, s.type || 'video/mp4', 'HD', 0);
-                                }
+                        var sources = video.querySelectorAll('source');
+                        for (var j = 0; j < sources.length; j++) {
+                            var s = sources[j];
+                            if (s.src && !isWebPage(s.src) && s.src.indexOf('blob:') !== 0) {
+                                return { url: s.src, title: document.title, mime: s.type || 'video/mp4', quality: 'HD', size: 0 };
                             }
                         }
 
-                        // 2. Facebook Enterprise Native MP4 Extractor
-                        if (location.host.indexOf('facebook.com') !== -1) {
-                            var html = document.documentElement.innerHTML;
-                            var fbRegexes = [
-                                /"browser_native_hd_url":"(https:[^"]+)"/g,
-                                /"browser_native_sd_url":"(https:[^"]+)"/g,
-                                /"playable_url_quality_hd":"(https:[^"]+)"/g,
-                                /"playable_url":"(https:[^"]+)"/g,
-                                /"hd_src":"(https:[^"]+)"/g,
-                                /"sd_src":"(https:[^"]+)"/g
-                            ];
-                            for (var r = 0; r < fbRegexes.length; r++) {
-                                var regex = fbRegexes[r];
-                                var match;
-                                while ((match = regex.exec(html)) !== null) {
-                                    var raw = match[1].replace(/\\\/|\\\//g, '/').replace(/\\u0026/g, '&');
-                                    var qual = (regex.source.indexOf('hd') !== -1) ? '1080p / 720p HD' : 'SD';
-                                    report(raw, document.title, 'video/mp4', qual, 0);
-                                }
-                            }
-                        }
-
-                        // 3. YouTube Enterprise Extractor (Inspect window.ytInitialPlayerResponse)
+                        // YouTube Stream Extraction
                         if (location.host.indexOf('youtube.com') !== -1) {
                             try {
                                 var pr = window.ytInitialPlayerResponse;
-                                if (pr && pr.streamingData && pr.streamingData.formats) {
-                                    var videoTitle = (pr.videoDetails && pr.videoDetails.title) ? pr.videoDetails.title : document.title;
-                                    var formats = pr.streamingData.formats;
-                                    for (var f = 0; f < formats.length; f++) {
-                                        var fmt = formats[f];
-                                        if (fmt.url) {
-                                            var qual = fmt.qualityLabel ? (fmt.qualityLabel + ' (MP4)') : 'HD';
-                                            var sz = fmt.contentLength ? parseInt(fmt.contentLength) : 0;
-                                            report(fmt.url, videoTitle, fmt.mimeType || 'video/mp4', qual, sz);
-                                        }
+                                if (pr && pr.streamingData && pr.streamingData.formats && pr.streamingData.formats.length > 0) {
+                                    var fmt = pr.streamingData.formats[pr.streamingData.formats.length - 1];
+                                    if (fmt && fmt.url) {
+                                        var vt = (pr.videoDetails && pr.videoDetails.title) ? pr.videoDetails.title : document.title;
+                                        return { url: fmt.url, title: vt, mime: fmt.mimeType || 'video/mp4', quality: fmt.qualityLabel || '720p HD', size: parseInt(fmt.contentLength || '0') };
                                     }
                                 }
                             } catch(e) {}
                         }
+
+                        // Facebook Stream Extraction
+                        if (location.host.indexOf('facebook.com') !== -1) {
+                            var html = document.documentElement.innerHTML;
+                            var fbRegexes = [
+                                /"browser_native_hd_url":"(https:[^"]+)"/,
+                                /"playable_url_quality_hd":"(https:[^"]+)"/,
+                                /"browser_native_sd_url":"(https:[^"]+)"/,
+                                /"playable_url":"(https:[^"]+)"/
+                            ];
+                            for (var r = 0; r < fbRegexes.length; r++) {
+                                var m = fbRegexes[r].exec(html);
+                                if (m) {
+                                    var unesc = m[1].replace(/\\\/|\\\//g, '/').replace(/\\u0026/g, '&');
+                                    return { url: unesc, title: document.title, mime: 'video/mp4', quality: (r < 2 ? '1080p / 720p HD' : 'SD'), size: 0 };
+                                }
+                            }
+                        }
+
+                        return { url: window.location.href, title: document.title, mime: 'video/mp4', quality: 'HD', size: 0 };
                     }
 
-                    scanPage();
-                    if (!window.__agySnifferLoop) {
-                        window.__agySnifferLoop = setInterval(scanPage, 1800);
+                    function attachDedicatedButton(video) {
+                        if (!video || video.__agyAttached) return;
+                        video.__agyAttached = true;
+
+                        var parent = video.parentElement || video.parentNode;
+                        if (!parent) return;
+
+                        var comp = window.getComputedStyle(parent);
+                        if (comp.position === 'static') {
+                            parent.style.position = 'relative';
+                        }
+
+                        var btn = document.createElement('div');
+                        btn.className = 'agy-dedicated-badge';
+                        btn.innerHTML = '⬇ Download';
+                        parent.appendChild(btn);
+
+                        btn.addEventListener('click', function(e) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            var st = resolveBestStream(video);
+                            if (window.AndroidVideoSniffer && st) {
+                                window.AndroidVideoSniffer.onDirectDownloadClick(st.url, st.title, st.mime, st.quality, st.size);
+                            }
+                        });
+
+                        // Notify when this video is playing
+                        function onPlay() {
+                            var st = resolveBestStream(video);
+                            if (window.AndroidVideoSniffer && st) {
+                                window.AndroidVideoSniffer.onActiveVideoPlaying(st.url, st.title, st.mime, st.quality, st.size);
+                            }
+                        }
+                        video.addEventListener('play', onPlay);
+                        video.addEventListener('playing', onPlay);
+                    }
+
+                    function scanPageVideos() {
+                        var videos = document.querySelectorAll('video');
+                        for (var i = 0; i < videos.length; i++) {
+                            attachDedicatedButton(videos[i]);
+                            var st = resolveBestStream(videos[i]);
+                            if (st && st.url && !isWebPage(st.url) && window.AndroidVideoSniffer) {
+                                window.AndroidVideoSniffer.onVideoFound(st.url, st.title, st.mime, st.quality, st.size);
+                            }
+                        }
+                    }
+
+                    scanPageVideos();
+                    if (!window.__agyDedicatedScanLoop) {
+                        window.__agyDedicatedScanLoop = setInterval(scanPageVideos, 1600);
                     }
                 } catch(e) {}
             })();

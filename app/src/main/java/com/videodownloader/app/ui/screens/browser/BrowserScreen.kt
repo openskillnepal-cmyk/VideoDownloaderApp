@@ -84,9 +84,20 @@ fun BrowserScreen(
     }
 
     val snifferHelper = remember {
-        VideoSnifferHelper { detectedVideo ->
-            viewModel.addDetectedVideo(detectedVideo)
-        }
+        VideoSnifferHelper(
+            onVideoDetected = { detectedVideo ->
+                viewModel.addDetectedVideo(detectedVideo)
+            },
+            onActiveVideoChanged = { activeVideo ->
+                viewModel.setActivePlayingVideo(activeVideo)
+            },
+            onDirectDownloadRequested = { targetVideo ->
+                viewModel.downloadVideo(targetVideo)
+                scope.launch {
+                    snackbarHostState.showSnackbar("Download started: ${targetVideo.title}")
+                }
+            }
+        )
     }
 
     // Handle physical/gesture back button for browser history
@@ -281,40 +292,74 @@ fun BrowserScreen(
             }
         },
         floatingActionButton = {
+            val activeVideo = uiState.activePlayingVideo
+            val hasVideos = uiState.detectedVideos.isNotEmpty() || activeVideo != null
+
             AnimatedVisibility(
-                visible = uiState.detectedVideos.isNotEmpty(),
+                visible = hasVideos,
                 enter = scaleIn() + fadeIn(),
                 exit = scaleOut() + fadeOut()
             ) {
-                BadgedBox(
-                    badge = {
-                        Badge(
-                            containerColor = BrandRose,
-                            contentColor = Color.White,
-                            modifier = Modifier.offset(x = (-4).dp, y = 4.dp)
-                        ) {
-                            Text(
-                                text = uiState.detectedVideos.size.toString(),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                ) {
+                if (activeVideo != null) {
+                    // Dedicated focused button for the currently playing video
                     ExtendedFloatingActionButton(
-                        onClick = { viewModel.setBottomSheetVisible(true) },
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.scale(if (uiState.detectedVideos.isNotEmpty()) pulseScale else 1.0f),
+                        onClick = {
+                            viewModel.downloadVideo(activeVideo)
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Downloading playing video: ${activeVideo.title}")
+                            }
+                        },
+                        containerColor = BrandEmerald,
+                        contentColor = Color.White,
+                        modifier = Modifier.scale(pulseScale),
                         elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 8.dp)
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Download (${uiState.detectedVideos.size})",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
+                        Column {
+                            Text(
+                                text = "Download Playing Video",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = "${activeVideo.quality} • ${if (activeVideo.sizeBytes > 0) formatSniffedBytes(activeVideo.sizeBytes) else "HD"}",
+                                fontSize = 10.sp,
+                                color = Color.White.copy(alpha = 0.9f)
+                            )
+                        }
+                    }
+                } else {
+                    BadgedBox(
+                        badge = {
+                            Badge(
+                                containerColor = BrandRose,
+                                contentColor = Color.White,
+                                modifier = Modifier.offset(x = (-4).dp, y = 4.dp)
+                            ) {
+                                Text(
+                                    text = uiState.detectedVideos.size.toString(),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    ) {
+                        ExtendedFloatingActionButton(
+                            onClick = { viewModel.setBottomSheetVisible(true) },
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.scale(pulseScale),
+                            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Download (${uiState.detectedVideos.size})",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                        }
                     }
                 }
             }
@@ -509,7 +554,8 @@ fun DetectedVideoCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        shape = RoundedCornerShape(16.dp)
+        shape = RoundedCornerShape(16.dp),
+        border = if (video.isPlaying) androidx.compose.foundation.BorderStroke(1.5.dp, BrandEmerald) else null
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
@@ -527,6 +573,22 @@ fun DetectedVideoCard(
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (video.isPlaying) {
+                        Surface(
+                            color = BrandEmerald,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            Text(
+                                text = "▶ Playing",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
                     if (video.sizeBytes > 0) {
                         Surface(
                             color = BrandEmerald.copy(alpha = 0.2f),

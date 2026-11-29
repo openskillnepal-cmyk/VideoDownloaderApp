@@ -18,6 +18,7 @@ data class BrowserUiState(
     val pageTitle: String = "",
     val pageProgress: Int = 0,
     val isLoading: Boolean = false,
+    val activePlayingVideo: DetectedVideo? = null,
     val detectedVideos: List<DetectedVideo> = emptyList(),
     val isBottomSheetVisible: Boolean = false
 )
@@ -48,6 +49,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _uiState.value = _uiState.value.copy(
             currentUrl = formattedUrl,
             inputUrl = formattedUrl,
+            activePlayingVideo = null,
             detectedVideos = emptyList(),
             isBottomSheetVisible = false
         )
@@ -59,6 +61,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             currentUrl = url,
             inputUrl = url,
             isLoading = true,
+            activePlayingVideo = null,
             detectedVideos = emptyList()
         )
     }
@@ -86,6 +89,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 detectedVideos = currentList + video
             )
         }
+    }
+
+    fun setActivePlayingVideo(video: DetectedVideo) {
+        val playingVideo = video.copy(isPlaying = true)
+        val updatedList = _uiState.value.detectedVideos.map {
+            if (it.url == playingVideo.url) playingVideo else it.copy(isPlaying = false)
+        }
+        val finalList = if (updatedList.none { it.url == playingVideo.url }) {
+            listOf(playingVideo) + updatedList
+        } else {
+            updatedList
+        }
+        _uiState.value = _uiState.value.copy(
+            activePlayingVideo = playingVideo,
+            detectedVideos = finalList
+        )
     }
 
     fun setBottomSheetVisible(visible: Boolean) {
