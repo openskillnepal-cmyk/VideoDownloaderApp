@@ -556,18 +556,21 @@ private fun formatBytes(bytes: Long): String {
 private fun shareDownloadedVideo(context: Context, item: DownloadEntity) {
     try {
         val path = item.filePath ?: return
-        val file = File(path)
-        if (!file.exists()) return
-
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.provider",
-            file
-        )
+        val shareUri = if (path.startsWith("content://")) {
+            Uri.parse(path)
+        } else {
+            val file = File(path)
+            if (!file.exists()) return
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.provider",
+                file
+            )
+        }
 
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = item.mimeType
-            putExtra(Intent.EXTRA_STREAM, uri)
+            type = if (item.mimeType.isNotBlank()) item.mimeType else "video/*"
+            putExtra(Intent.EXTRA_STREAM, shareUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "Share Video"))

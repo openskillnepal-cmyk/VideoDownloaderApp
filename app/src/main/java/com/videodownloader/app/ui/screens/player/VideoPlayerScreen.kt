@@ -105,6 +105,7 @@ fun VideoPlayerScreen(
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                     useController = true
+                    keepScreenOn = true
                     this.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 }
             },

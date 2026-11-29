@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.*
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -79,6 +80,11 @@ fun BrowserScreen(
         VideoSnifferHelper { detectedVideo ->
             viewModel.addDetectedVideo(detectedVideo)
         }
+    }
+
+    // Handle physical/gesture back button for browser history
+    BackHandler(enabled = webViewInstance?.canGoBack() == true) {
+        webViewInstance?.goBack()
     }
 
     // Pulse animation for the detected videos button

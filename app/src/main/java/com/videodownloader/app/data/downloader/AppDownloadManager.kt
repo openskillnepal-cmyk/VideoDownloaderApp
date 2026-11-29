@@ -1,5 +1,7 @@
 package com.videodownloader.app.data.downloader
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
@@ -7,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.app.NotificationCompat
 import com.videodownloader.app.data.local.DownloadDao
 import com.videodownloader.app.model.DownloadEntity
 import com.videodownloader.app.model.DownloadStatus
@@ -14,6 +17,7 @@ import kotlinx.coroutines.*
 import java.io.*
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class AppDownloadManager(
@@ -22,6 +26,28 @@ class AppDownloadManager(
 ) {
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeJobs = ConcurrentHashMap<Long, Job>()
+
+    private val notificationManager =
+        context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private val CHANNEL_ID = "video_downloads_channel"
+
+    init {
+        createNotificationChannel()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Video Downloads",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Shows progress of active video downloads"
+                setShowBadge(false)
+            }
+            notificationManager.createNotificationChannel(channel)
+        }
+    }
 
     suspend fun startDownload(
         videoUrl: String,
@@ -82,19 +108,24 @@ class AppDownloadManager(
         var outputStream: OutputStream? = null
         var targetUriString: String? = null
         var isMediaStore = false
+        val notificationId = (entityId % 100000).toInt()
 
         try {
+            updateNotification(notificationId, fullFilename, 0, 0, false)
+
             connection = openConnectionWithRedirects(videoUrl)
             val responseCode = connection.responseCode
 
             if (responseCode !in 200..299) {
                 val errorMsg = "HTTP $responseCode: ${connection.responseMessage}"
+                cancelNotification(notificationId)
                 failDownload(entityId, errorMsg)
                 return
             }
 
             val contentType = connection.contentType ?: ""
             if (contentType.contains("text/html", ignoreCase = true)) {
+                cancelNotification(notificationId)
                 failDownload(
                     entityId,
                     "Link is a web page, not a direct video stream. Use the in-app Browser tab to play and detect videos."
@@ -104,7 +135,6 @@ class AppDownloadManager(
 
             val contentLength = connection.contentLengthLong
 
-            // Open output stream using Scoped Storage (MediaStore) or app-specific external storage
             val streamPair = openOutputStreamForVideo(fullFilename, mimeType)
             outputStream = streamPair.first
             targetUriString = streamPair.second
@@ -131,6 +161,7 @@ class AppDownloadManager(
                 if (!coroutineScope.isActive) {
                     inputStream.close()
                     outputStream.close()
+                    cancelNotification(notificationId)
                     return
                 }
 
@@ -150,6 +181,7 @@ class AppDownloadManager(
                             )
                         )
                     }
+                    updateNotification(notificationId, fullFilename, totalBytesRead, contentLength, false)
                 }
             }
 
@@ -189,13 +221,52 @@ class AppDownloadManager(
                     )
                 )
             }
+
+            completeNotification(notificationId, fullFilename)
         } catch (e: Exception) {
+            cancelNotification(notificationId)
             failDownload(entityId, e.localizedMessage ?: e.javaClass.simpleName)
         } finally {
             try { outputStream?.close() } catch (_: Exception) {}
             connection?.disconnect()
             activeJobs.remove(entityId)
         }
+    }
+
+    private fun updateNotification(id: Int, title: String, bytes: Long, total: Long, isIndeterminate: Boolean) {
+        try {
+            val progress = if (total > 0) ((bytes.toFloat() / total) * 100).toInt() else 0
+            val subText = if (total > 0) "${formatBytes(bytes)} / ${formatBytes(total)}" else formatBytes(bytes)
+
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle(title)
+                .setContentText(subText)
+                .setProgress(100, progress, isIndeterminate || total <= 0)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+
+            notificationManager.notify(id, builder.build())
+        } catch (_: Exception) {}
+    }
+
+    private fun completeNotification(id: Int, title: String) {
+        try {
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Download Complete")
+                .setContentText(title)
+                .setOngoing(false)
+                .setAutoCancel(true)
+
+            notificationManager.notify(id, builder.build())
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelNotification(id: Int) {
+        try {
+            notificationManager.cancel(id)
+        } catch (_: Exception) {}
     }
 
     private suspend fun failDownload(entityId: Long, reason: String) {
@@ -301,6 +372,7 @@ class AppDownloadManager(
     fun cancelDownload(downloadId: Long) {
         activeJobs[downloadId]?.cancel()
         activeJobs.remove(downloadId)
+        cancelNotification((downloadId % 100000).toInt())
         coroutineScope.launch {
             val record = downloadDao.getDownloadById(downloadId)
             if (record != null) {
@@ -312,6 +384,7 @@ class AppDownloadManager(
     suspend fun deleteDownload(item: DownloadEntity) {
         activeJobs[item.id]?.cancel()
         activeJobs.remove(item.id)
+        cancelNotification((item.id % 100000).toInt())
         item.filePath?.let { path ->
             try {
                 if (path.startsWith("content://")) {
@@ -341,6 +414,18 @@ class AppDownloadManager(
     private fun sanitizeFilename(name: String): String {
         return name.replace("[^a-zA-Z0-9._-]".toRegex(), "_").take(60)
             .ifBlank { "video_${System.currentTimeMillis()}" }
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes <= 0) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB")
+        var size = bytes.toDouble()
+        var unitIndex = 0
+        while (size >= 1024 && unitIndex < units.size - 1) {
+            size /= 1024
+            unitIndex++
+        }
+        return String.format(Locale.getDefault(), "%.1f %s", size, units[unitIndex])
     }
 
     private fun getExtensionFromMimeOrUrl(url: String, mimeType: String): String {
