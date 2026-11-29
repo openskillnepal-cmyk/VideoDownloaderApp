@@ -55,8 +55,25 @@ class AppDownloadManager(
         suggestedTitle: String,
         mimeType: String = "video/mp4"
     ): Long {
-        val sanitizedTitle = sanitizeFilename(suggestedTitle)
-        val fileExtension = getExtensionFromMimeOrUrl(videoUrl, mimeType)
+        var resolvedUrl = videoUrl
+        var resolvedTitle = suggestedTitle
+        var resolvedMime = mimeType
+
+        // Automated stream resolution if the link is a platform webpage
+        if (com.videodownloader.app.data.sniffer.VideoUrlResolver.isPlatformWebUrl(videoUrl) &&
+            !com.videodownloader.app.data.sniffer.VideoUrlResolver.isDirectMediaUrl(videoUrl)) {
+            val resolved = com.videodownloader.app.data.sniffer.VideoUrlResolver.resolveVideo(videoUrl)
+            if (resolved.success && resolved.videoUrl.isNotBlank()) {
+                resolvedUrl = resolved.videoUrl
+                if (resolvedTitle.isBlank() || resolvedTitle.startsWith("video_")) {
+                    resolvedTitle = resolved.title
+                }
+                resolvedMime = resolved.mimeType
+            }
+        }
+
+        val sanitizedTitle = sanitizeFilename(resolvedTitle)
+        val fileExtension = getExtensionFromMimeOrUrl(resolvedUrl, resolvedMime)
         val fullFilename = if (sanitizedTitle.endsWith(fileExtension, ignoreCase = true)) {
             sanitizedTitle
         } else {
@@ -65,23 +82,23 @@ class AppDownloadManager(
 
         val initialEntity = DownloadEntity(
             downloadId = System.currentTimeMillis(),
-            url = videoUrl,
+            url = resolvedUrl,
             title = fullFilename,
             filePath = null,
             fileSize = 0,
             bytesDownloaded = 0,
             status = DownloadStatus.DOWNLOADING,
-            mimeType = mimeType,
+            mimeType = resolvedMime,
             errorMessage = null,
             createdAt = System.currentTimeMillis()
         )
         val entityId = downloadDao.insert(initialEntity)
 
         val downloadJob = coroutineScope.launch {
-            if (isHlsStream(videoUrl, mimeType)) {
-                streamHlsVideo(entityId, videoUrl, fullFilename, (entityId % 100000).toInt())
+            if (isHlsStream(resolvedUrl, resolvedMime)) {
+                streamHlsVideo(entityId, resolvedUrl, fullFilename, (entityId % 100000).toInt())
             } else {
-                streamDirectVideo(entityId, videoUrl, fullFilename, mimeType, (entityId % 100000).toInt())
+                streamDirectVideo(entityId, resolvedUrl, fullFilename, resolvedMime, (entityId % 100000).toInt())
             }
         }
         activeJobs[entityId] = downloadJob
@@ -323,11 +340,13 @@ class AppDownloadManager(
             }
 
             val contentType = connection.contentType ?: ""
-            if (contentType.contains("text/html", ignoreCase = true)) {
+            if (contentType.contains("text/html", ignoreCase = true) ||
+                contentType.contains("application/xhtml", ignoreCase = true) ||
+                (contentType.contains("text/plain", ignoreCase = true) && !isHlsStream(videoUrl, mimeType))) {
                 cancelNotification(notificationId)
                 failDownload(
                     entityId,
-                    "Link is an HTML web page, not a direct video stream. Play the video in the Browser tab to extract the video."
+                    "Link returned an HTML webpage instead of video content. Please open the link in the Browser tab to play and extract the video stream."
                 )
                 return
             }

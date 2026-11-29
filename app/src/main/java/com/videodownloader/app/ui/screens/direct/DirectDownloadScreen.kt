@@ -61,7 +61,8 @@ val SAMPLE_VIDEOS = listOf(
 @Composable
 fun DirectDownloadScreen(
     initialUrl: String = "",
-    onNavigateToDownloads: () -> Unit = {}
+    onNavigateToDownloads: () -> Unit = {},
+    onNavigateToBrowser: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as VideoDownloaderApp
@@ -72,6 +73,9 @@ fun DirectDownloadScreen(
     var urlInput by remember { mutableStateOf(initialUrl) }
     var filenameInput by remember { mutableStateOf("") }
     var isDownloading by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf<String?>(null) }
+    var unresolvedWebUrl by remember { mutableStateOf<String?>(null) }
+    var unresolvedWebReason by remember { mutableStateOf<String?>(null) }
 
     // Check clipboard on launch
     var clipboardUrl by remember { mutableStateOf<String?>(null) }
@@ -258,27 +262,97 @@ fun DirectDownloadScreen(
 
                         Spacer(modifier = Modifier.height(18.dp))
 
+                        // Resolution / Webpage Prompt Card
+                        if (!unresolvedWebUrl.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = BrandPurple.copy(alpha = 0.15f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 14.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.Language, contentDescription = null, tint = BrandCyan, modifier = Modifier.size(20.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            "Webpage Detected",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        unresolvedWebReason ?: "This link is a webpage. Dynamic video players (YouTube, TikTok, Facebook) require in-browser playback to authorize the video stream.",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Button(
+                                        onClick = {
+                                            val target = unresolvedWebUrl ?: ""
+                                            unresolvedWebUrl = null
+                                            unresolvedWebReason = null
+                                            onNavigateToBrowser(target)
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Open in Browser to Play & Download", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
                         // Download Action Button
                         Button(
                             onClick = {
                                 if (urlInput.isNotBlank()) {
                                     isDownloading = true
+                                    unresolvedWebUrl = null
+                                    unresolvedWebReason = null
+                                    statusText = "Analyzing & extracting video..."
+
                                     scope.launch {
                                         try {
-                                            val title = if (filenameInput.isNotBlank()) {
-                                                filenameInput
+                                            val cleanInput = urlInput.trim()
+                                            val isDirect = com.videodownloader.app.data.sniffer.VideoUrlResolver.isDirectMediaUrl(cleanInput)
+                                            
+                                            if (isDirect) {
+                                                val title = if (filenameInput.isNotBlank()) {
+                                                    filenameInput
+                                                } else {
+                                                    cleanInput.substringBefore("?").substringAfterLast("/").ifBlank { "video_${System.currentTimeMillis() % 10000}" }
+                                                }
+                                                downloadManager.startDownload(cleanInput, title)
+                                                snackbarHostState.showSnackbar("Download started! Check My Downloads.")
+                                                urlInput = ""
+                                                filenameInput = ""
+                                                onNavigateToDownloads()
                                             } else {
-                                                urlInput.substringBefore("?").substringAfterLast("/").ifBlank { "video_${System.currentTimeMillis() % 10000}" }
+                                                statusText = "Resolving video stream..."
+                                                val resolved = com.videodownloader.app.data.sniffer.VideoUrlResolver.resolveVideo(cleanInput)
+                                                if (resolved.success && resolved.videoUrl.isNotBlank()) {
+                                                    val title = if (filenameInput.isNotBlank()) filenameInput else resolved.title
+                                                    downloadManager.startDownload(resolved.videoUrl, title, resolved.mimeType)
+                                                    snackbarHostState.showSnackbar("Extracted ${resolved.quality} stream! Downloading...")
+                                                    urlInput = ""
+                                                    filenameInput = ""
+                                                    onNavigateToDownloads()
+                                                } else {
+                                                    unresolvedWebUrl = cleanInput
+                                                    unresolvedWebReason = resolved.errorMessage
+                                                }
                                             }
-                                            downloadManager.startDownload(urlInput, title)
-                                            snackbarHostState.showSnackbar("Download started! Check My Downloads.")
-                                            urlInput = ""
-                                            filenameInput = ""
-                                            onNavigateToDownloads()
                                         } catch (e: Exception) {
-                                            snackbarHostState.showSnackbar("Download error: ${e.localizedMessage}")
+                                            snackbarHostState.showSnackbar("Resolution error: ${e.localizedMessage}")
                                         } finally {
                                             isDownloading = false
+                                            statusText = null
                                         }
                                     }
                                 }
@@ -293,7 +367,7 @@ fun DirectDownloadScreen(
                             if (isDownloading) {
                                 CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text("Starting Download...")
+                                Text(statusText ?: "Processing Video...")
                             } else {
                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
                                 Spacer(modifier = Modifier.width(8.dp))

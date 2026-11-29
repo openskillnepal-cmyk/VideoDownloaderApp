@@ -59,6 +59,7 @@ val POPULAR_PORTALS = listOf(
 @Composable
 fun BrowserScreen(
     viewModel: BrowserViewModel = viewModel(),
+    initialSearchUrl: String? = null,
     onPreviewVideo: (String, String) -> Unit = { _, _ -> }
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -74,6 +75,12 @@ fun BrowserScreen(
         focusManager.clearFocus()
         val formatted = viewModel.loadUrl(query)
         webViewInstance?.loadUrl(formatted)
+    }
+
+    LaunchedEffect(initialSearchUrl) {
+        if (!initialSearchUrl.isNullOrBlank()) {
+            executeSearch(initialSearchUrl)
+        }
     }
 
     val snifferHelper = remember {

@@ -19,9 +19,15 @@ class VideoSnifferHelper(
      * Inspects network requests intercepted by WebViewClient.
      */
     fun checkWebResource(request: WebResourceRequest): Boolean {
+        // Never intercept main document frame (webpage HTML) as video
+        if (request.isForMainFrame) return false
+
         val rawUrl = request.url.toString()
+        if (isWebPageDocument(rawUrl)) return false
+
         if (isVideoUrl(rawUrl)) {
             val (cleanUrl, estimatedSize) = cleanStreamUrl(rawUrl)
+            if (isWebPageDocument(cleanUrl)) return false
             val title = if (currentPageTitle.isNotBlank()) sanitizeTitle(currentPageTitle) else extractTitleFromUrl(cleanUrl)
             val mime = inferMimeType(cleanUrl)
             val quality = inferQuality(cleanUrl)
@@ -30,8 +36,9 @@ class VideoSnifferHelper(
         }
 
         val acceptHeader = request.requestHeaders["Accept"] ?: ""
-        if (acceptHeader.contains("video/")) {
+        if (acceptHeader.contains("video/") && !acceptHeader.contains("text/html")) {
             val (cleanUrl, estimatedSize) = cleanStreamUrl(rawUrl)
+            if (isWebPageDocument(cleanUrl)) return false
             val title = if (currentPageTitle.isNotBlank()) sanitizeTitle(currentPageTitle) else extractTitleFromUrl(cleanUrl)
             val quality = inferQuality(cleanUrl)
             registerVideo(cleanUrl, title, acceptHeader, quality, estimatedSize)
@@ -51,8 +58,10 @@ class VideoSnifferHelper(
 
     @JavascriptInterface
     fun onVideoFound(url: String?, title: String?, mime: String?, quality: String?, sizeBytes: Long) {
-        if (url.isNullOrBlank() || url.startsWith("blob:") || url.startsWith("data:")) return
+        if (url.isNullOrBlank() || url.startsWith("blob:") || url.startsWith("data:") || isWebPageDocument(url)) return
         val (cleanUrl, parsedSize) = cleanStreamUrl(url)
+        if (isWebPageDocument(cleanUrl)) return
+
         val finalSize = if (sizeBytes > 0) sizeBytes else parsedSize
         val resolvedTitle = when {
             !title.isNullOrBlank() -> sanitizeTitle(title)
@@ -72,7 +81,7 @@ class VideoSnifferHelper(
         sizeBytes: Long
     ) {
         val clean = url.trim()
-        if (clean.isBlank() || detectedUrls.contains(clean)) return
+        if (clean.isBlank() || isWebPageDocument(clean) || detectedUrls.contains(clean)) return
         
         // Filter out audio-only streams (e.g., YouTube itag 140 or audio mimes)
         if (clean.contains("mime=audio") || clean.contains("itag=140") || clean.contains("itag=251") || mimeType.startsWith("audio/")) {
@@ -97,7 +106,24 @@ class VideoSnifferHelper(
             ".mp4", ".m4v", ".webm", ".mkv", ".flv", ".mov", ".3gp", ".m3u8", ".ts"
         )
 
+        fun isWebPageDocument(url: String): Boolean {
+            val clean = url.substringBefore("?").lowercase().trim()
+            if (clean.endsWith(".html") || clean.endsWith(".htm") || clean.endsWith(".php") ||
+                clean.endsWith(".jsp") || clean.endsWith(".aspx") || clean.endsWith(".do")) {
+                return true
+            }
+            // Reject top-level social media and navigation URLs
+            if (clean.contains("youtube.com/watch") || clean.contains("m.youtube.com/watch") ||
+                clean.contains("facebook.com/watch") || clean.contains("facebook.com/reel") ||
+                clean.contains("facebook.com/story") || clean.contains("instagram.com/reel") ||
+                clean.contains("instagram.com/p/") || clean.contains("tiktok.com/@")) {
+                return true
+            }
+            return false
+        }
+
         fun isVideoUrl(url: String): Boolean {
+            if (isWebPageDocument(url)) return false
             val lower = url.substringBefore("?").lowercase()
             return VIDEO_EXTENSIONS.any { lower.endsWith(it) } ||
                     url.contains(".mp4?") ||
@@ -196,8 +222,17 @@ class VideoSnifferHelper(
         val JS_SNIFFER_INJECTION = """
             (function() {
                 try {
+                    function isWebPage(u) {
+                        if (!u || typeof u !== 'string') return true;
+                        if (u === window.location.href || u === window.location.href + '#' || (u + '/') === window.location.href) return true;
+                        var lower = u.split('?')[0].toLowerCase();
+                        if (lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.php') || lower.endsWith('.jsp') || lower.endsWith('.aspx')) return true;
+                        if (u.indexOf('youtube.com/watch') !== -1 || u.indexOf('facebook.com/watch') !== -1 || u.indexOf('instagram.com/reel') !== -1 || u.indexOf('tiktok.com/@') !== -1) return true;
+                        return false;
+                    }
+
                     function report(url, title, mime, quality, size) {
-                        if (!url || typeof url !== 'string') return;
+                        if (!url || typeof url !== 'string' || isWebPage(url)) return;
                         if (url.indexOf('blob:') === 0 || url.indexOf('data:') === 0) return;
                         if (window.AndroidVideoSniffer) {
                             try {
@@ -212,13 +247,13 @@ class VideoSnifferHelper(
                         for (var i = 0; i < videos.length; i++) {
                             var v = videos[i];
                             var src = v.currentSrc || v.src;
-                            if (src && src.indexOf('blob:') !== 0) {
+                            if (src && !isWebPage(src) && src.indexOf('blob:') !== 0) {
                                 report(src, document.title, 'video/mp4', 'HD', 0);
                             }
                             var sources = v.querySelectorAll('source');
                             for (var j = 0; j < sources.length; j++) {
                                 var s = sources[j];
-                                if (s.src && s.src.indexOf('blob:') !== 0) {
+                                if (s.src && !isWebPage(s.src) && s.src.indexOf('blob:') !== 0) {
                                     report(s.src, document.title, s.type || 'video/mp4', 'HD', 0);
                                 }
                             }

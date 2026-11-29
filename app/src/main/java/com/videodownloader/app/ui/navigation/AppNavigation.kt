@@ -121,6 +121,8 @@ fun AppNavigation(
             }
         }
     ) { innerPadding ->
+        var browserInitialUrl by remember { mutableStateOf<String?>(null) }
+
         NavHost(
             navController = navController,
             startDestination = if (!initialSharedUrl.isNullOrBlank()) Screen.Direct.route else Screen.Browser.route,
@@ -128,6 +130,7 @@ fun AppNavigation(
         ) {
             composable(Screen.Browser.route) {
                 BrowserScreen(
+                    initialSearchUrl = browserInitialUrl,
                     onPreviewVideo = { url, title ->
                         navController.navigate(Screen.Player.createRoute(url, title))
                     }
@@ -140,6 +143,16 @@ fun AppNavigation(
                     onNavigateToDownloads = {
                         navController.navigate(Screen.Downloads.route) {
                             popUpTo(Screen.Browser.route)
+                        }
+                    },
+                    onNavigateToBrowser = { targetUrl ->
+                        browserInitialUrl = targetUrl
+                        navController.navigate(Screen.Browser.route) {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
                         }
                     }
                 )
