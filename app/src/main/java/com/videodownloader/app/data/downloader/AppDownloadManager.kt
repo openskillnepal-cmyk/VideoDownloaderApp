@@ -1,27 +1,32 @@
 package com.videodownloader.app.data.downloader
 
-import android.app.DownloadManager
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
 import com.videodownloader.app.data.local.DownloadDao
 import com.videodownloader.app.model.DownloadEntity
 import com.videodownloader.app.model.DownloadStatus
 import kotlinx.coroutines.*
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 class AppDownloadManager(
     private val context: Context,
     private val downloadDao: DownloadDao
 ) {
-    private val systemDownloadManager =
-        context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val activeJobs = ConcurrentHashMap<Long, Job>()
 
-    init {
-        startProgressTracker()
-    }
-
+    /**
+     * Starts a high-speed background video download using direct streaming with coroutines.
+     * This avoids DownloadManager permission bottlenecks and never remains stuck in "PENDING".
+     */
     suspend fun startDownload(
         videoUrl: String,
         suggestedTitle: String,
@@ -35,51 +40,173 @@ class AppDownloadManager(
             "$sanitizedTitle.$fileExtension"
         }
 
-        // Ensure target directory exists
-        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-        val downloadFolder = File(moviesDir, "VideoDownloader")
-        if (!downloadFolder.exists()) {
-            downloadFolder.mkdirs()
-        }
-        val targetFile = File(downloadFolder, fullFilename)
+        val targetFile = getDestinationFile(fullFilename)
 
-        val request = DownloadManager.Request(Uri.parse(videoUrl)).apply {
-            setTitle(fullFilename)
-            setDescription("Downloading video...")
-            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            setAllowedOverMetered(true)
-            setAllowedOverRoaming(true)
-
-            // Save to public Movies/VideoDownloader folder (Scoped Storage)
-            setDestinationInExternalPublicDir(
-                Environment.DIRECTORY_MOVIES,
-                "VideoDownloader/$fullFilename"
-            )
-            setMimeType(mimeType)
-        }
-
-        val downloadId = systemDownloadManager.enqueue(request)
-
-        val entity = DownloadEntity(
-            downloadId = downloadId,
+        // Create initial record in database
+        val initialEntity = DownloadEntity(
+            downloadId = System.currentTimeMillis(),
             url = videoUrl,
             title = fullFilename,
-            filePath = targetFile.absolutePath, // Pre-record absolute path
+            filePath = targetFile.absolutePath,
             fileSize = 0,
             bytesDownloaded = 0,
             status = DownloadStatus.DOWNLOADING,
             mimeType = mimeType,
             createdAt = System.currentTimeMillis()
         )
-        downloadDao.insert(entity)
+        val entityId = downloadDao.insert(initialEntity)
 
-        return downloadId
+        // Launch direct streaming downloader
+        val downloadJob = coroutineScope.launch {
+            streamVideoToFile(entityId, videoUrl, fullFilename, targetFile, mimeType)
+        }
+        activeJobs[entityId] = downloadJob
+
+        return entityId
+    }
+
+    private suspend fun streamVideoToFile(
+        entityId: Long,
+        videoUrl: String,
+        fullFilename: String,
+        targetFile: File,
+        mimeType: String
+    ) {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = openConnectionWithRedirects(videoUrl)
+            val responseCode = connection.responseCode
+
+            if (responseCode in 200..299) {
+                val contentLength = connection.contentLengthLong
+                val inputStream = BufferedInputStream(connection.inputStream)
+                val outputStream = FileOutputStream(targetFile)
+
+                val buffer = ByteArray(32 * 1024) // 32 KB high-throughput buffer
+                var bytesRead: Int
+                var totalBytesRead = 0L
+                var lastUpdate = System.currentTimeMillis()
+
+                // Update total size if provided by server
+                val record = downloadDao.getDownloadById(entityId)
+                if (record != null) {
+                    downloadDao.update(
+                        record.copy(
+                            fileSize = if (contentLength > 0) contentLength else 0L,
+                            status = DownloadStatus.DOWNLOADING
+                        )
+                    )
+                }
+
+                while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                    if (!coroutineScope.isActive) {
+                        outputStream.close()
+                        inputStream.close()
+                        return
+                    }
+
+                    outputStream.write(buffer, 0, bytesRead)
+                    totalBytesRead += bytesRead
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastUpdate > 500) { // Smooth UI progress update every 500ms
+                        lastUpdate = now
+                        val current = downloadDao.getDownloadById(entityId)
+                        if (current != null) {
+                            downloadDao.update(
+                                current.copy(
+                                    bytesDownloaded = totalBytesRead,
+                                    fileSize = if (contentLength > 0) contentLength else totalBytesRead,
+                                    status = DownloadStatus.DOWNLOADING
+                                )
+                            )
+                        }
+                    }
+                }
+
+                outputStream.flush()
+                outputStream.close()
+                inputStream.close()
+
+                // Trigger MediaScanner so video appears in Gallery & VLC instantly
+                try {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(targetFile.absolutePath),
+                        arrayOf(mimeType),
+                        null
+                    )
+                } catch (_: Exception) {}
+
+                // Mark as completed
+                val completedRecord = downloadDao.getDownloadById(entityId)
+                if (completedRecord != null) {
+                    downloadDao.update(
+                        completedRecord.copy(
+                            bytesDownloaded = totalBytesRead,
+                            fileSize = totalBytesRead,
+                            status = DownloadStatus.COMPLETED,
+                            filePath = targetFile.absolutePath
+                        )
+                    )
+                }
+            } else {
+                val failedRecord = downloadDao.getDownloadById(entityId)
+                if (failedRecord != null) {
+                    downloadDao.update(failedRecord.copy(status = DownloadStatus.FAILED))
+                }
+            }
+        } catch (e: Exception) {
+            val failedRecord = downloadDao.getDownloadById(entityId)
+            if (failedRecord != null) {
+                downloadDao.update(failedRecord.copy(status = DownloadStatus.FAILED))
+            }
+        } finally {
+            connection?.disconnect()
+            activeJobs.remove(entityId)
+        }
+    }
+
+    private fun openConnectionWithRedirects(initialUrl: String): HttpURLConnection {
+        var url = initialUrl
+        var redirects = 0
+        while (redirects < 5) {
+            val connection = URL(url).openConnection() as HttpURLConnection
+            connection.instanceFollowRedirects = true
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
+            connection.setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+            )
+            connection.setRequestProperty("Accept", "*/*")
+            connection.setRequestProperty("Connection", "keep-alive")
+
+            val status = connection.responseCode
+            if (status == HttpURLConnection.HTTP_MOVED_PERM ||
+                status == HttpURLConnection.HTTP_MOVED_TEMP ||
+                status == HttpURLConnection.HTTP_SEE_OTHER ||
+                status == 307 || status == 308
+            ) {
+                val newUrl = connection.getHeaderField("Location")
+                if (!newUrl.isNullOrBlank()) {
+                    connection.disconnect()
+                    url = if (newUrl.startsWith("http")) newUrl else URL(URL(url), newUrl).toString()
+                    redirects++
+                    continue
+                }
+            }
+            return connection
+        }
+        throw IOException("Too many redirects: $initialUrl")
     }
 
     fun cancelDownload(downloadId: Long) {
-        systemDownloadManager.remove(downloadId)
+        activeJobs[downloadId]?.cancel()
+        activeJobs.remove(downloadId)
         coroutineScope.launch {
-            val record = downloadDao.getDownloadBySystemId(downloadId)
+            val record = downloadDao.getDownloadById(downloadId)
+                ?: downloadDao.getDownloadBySystemId(downloadId)
             if (record != null) {
                 downloadDao.update(record.copy(status = DownloadStatus.FAILED))
             }
@@ -87,11 +214,8 @@ class AppDownloadManager(
     }
 
     suspend fun deleteDownload(item: DownloadEntity) {
-        if (item.downloadId > 0) {
-            try {
-                systemDownloadManager.remove(item.downloadId)
-            } catch (_: Exception) {}
-        }
+        activeJobs[item.id]?.cancel()
+        activeJobs.remove(item.id)
         item.filePath?.let { path ->
             try {
                 val file = File(path)
@@ -101,96 +225,57 @@ class AppDownloadManager(
         downloadDao.delete(item)
     }
 
-    /**
-     * Resolves the best playable URI for ExoPlayer across Android 10+ Scoped Storage.
-     */
     fun getPlayableUri(item: DownloadEntity): String {
-        // 1. Try system DownloadManager content URI
-        if (item.downloadId > 0) {
-            try {
-                val dmUri = systemDownloadManager.getUriForDownloadedFile(item.downloadId)
-                if (dmUri != null) return dmUri.toString()
-            } catch (_: Exception) {}
-        }
-
-        // 2. Check local file on storage
+        // 1. Direct verified file path
         item.filePath?.let { path ->
             if (path.startsWith("content://") || path.startsWith("http://") || path.startsWith("https://")) {
                 return path
             }
             val file = File(path)
-            if (file.exists()) {
+            if (file.exists() && file.length() > 0) {
                 return Uri.fromFile(file).toString()
             }
         }
 
-        // 3. Fallback to expected Movies/VideoDownloader path
+        // 2. Check standard public storage directories
+        val candidateMovies = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+            "VideoDownloader/${item.title}"
+        )
+        if (candidateMovies.exists() && candidateMovies.length() > 0) {
+            return Uri.fromFile(candidateMovies).toString()
+        }
+
+        val candidateDownloads = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "VideoDownloader/${item.title}"
+        )
+        if (candidateDownloads.exists() && candidateDownloads.length() > 0) {
+            return Uri.fromFile(candidateDownloads).toString()
+        }
+
+        // 3. Fallback to stream URL
+        return item.url
+    }
+
+    private fun getDestinationFile(filename: String): File {
+        // Priority 1: Movies/VideoDownloader
         val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-        val candidate = File(moviesDir, "VideoDownloader/${item.title}")
-        if (candidate.exists()) {
-            return Uri.fromFile(candidate).toString()
+        val moviesAppDir = File(moviesDir, "VideoDownloader")
+        if (moviesAppDir.exists() || moviesAppDir.mkdirs()) {
+            return File(moviesAppDir, filename)
         }
 
-        // 4. Fallback to stream URL
-        return item.filePath ?: item.url
-    }
-
-    private fun startProgressTracker() {
-        coroutineScope.launch {
-            while (isActive) {
-                try {
-                    checkActiveDownloads()
-                } catch (_: Exception) {
-                }
-                delay(1000) // Poll every second for active downloads
-            }
+        // Priority 2: Download/VideoDownloader
+        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val downloadAppDir = File(downloadDir, "VideoDownloader")
+        if (downloadAppDir.exists() || downloadAppDir.mkdirs()) {
+            return File(downloadAppDir, filename)
         }
-    }
 
-    private suspend fun checkActiveDownloads() {
-        val query = DownloadManager.Query()
-        val cursor = systemDownloadManager.query(query) ?: return
-
-        cursor.use { c ->
-            val idIdx = c.getColumnIndex(DownloadManager.COLUMN_ID)
-            val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
-            val bytesDownloadedIdx = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-            val totalSizeIdx = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-            val localUriIdx = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
-
-            while (c.moveToNext()) {
-                val downloadId = c.getLong(idIdx)
-                val status = c.getInt(statusIdx)
-                val bytesDownloaded = c.getLong(bytesDownloadedIdx)
-                val totalSize = c.getLong(totalSizeIdx)
-                val localUri = c.getString(localUriIdx)
-
-                val existing = downloadDao.getDownloadBySystemId(downloadId) ?: continue
-
-                val newStatus = when (status) {
-                    DownloadManager.STATUS_SUCCESSFUL -> DownloadStatus.COMPLETED
-                    DownloadManager.STATUS_FAILED -> DownloadStatus.FAILED
-                    DownloadManager.STATUS_PAUSED -> DownloadStatus.PAUSED
-                    DownloadManager.STATUS_RUNNING -> DownloadStatus.DOWNLOADING
-                    else -> DownloadStatus.PENDING
-                }
-
-                // Resolve path without stripping URI schemes
-                val resolvedPath = when {
-                    localUri != null -> localUri
-                    else -> existing.filePath
-                }
-
-                downloadDao.update(
-                    existing.copy(
-                        status = newStatus,
-                        bytesDownloaded = bytesDownloaded,
-                        fileSize = if (totalSize > 0) totalSize else existing.fileSize,
-                        filePath = resolvedPath
-                    )
-                )
-            }
-        }
+        // Priority 3: App-specific external files (100% permission-free guarantee)
+        val fallbackDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
+        return File(fallbackDir, filename)
     }
 
     private fun sanitizeFilename(name: String): String {

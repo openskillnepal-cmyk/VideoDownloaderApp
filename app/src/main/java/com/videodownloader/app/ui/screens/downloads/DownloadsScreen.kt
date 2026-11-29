@@ -288,7 +288,7 @@ fun DownloadsScreen(
                                 }
                             },
                             onCancel = {
-                                downloadManager.cancelDownload(item.downloadId)
+                                downloadManager.cancelDownload(item.id)
                             }
                         )
                     }
